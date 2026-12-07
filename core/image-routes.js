@@ -24,4 +24,15 @@ async function authorizeVision(connections,providers,selection){
  if(caps.capabilities.vision.state!=='verified'||(await connections.read()).revision!==config.revision)throw Error('Vision not verified');
  return {...selected,capabilities:{...selected.capabilities,vision:true}};
 }
-module.exports={handle,authorizeVision};
+async function prepareInferenceImages({input,user,connections,providers,images}){
+ if(!Array.isArray(input?.messages))throw Error('Chat messages unavailable');
+ const hasReferences=input.messages.some(message=>require('./image-attachments').references(message?.content).length>0);
+ if(!hasReferences)return {provider:null,messages:input.messages,currentImage:false};
+ const currentImage=require('./vision-routing').currentImage(input);
+ if(!currentImage){await images.validateReferences(user,input.chatId,input.messages);return {provider:null,messages:input.messages,currentImage:false};}
+ if(input.useTools)throw Error('Image tool execution is not qualified');
+ const provider=await authorizeVision(connections,providers,input.selection);
+ const messages=await images.expand(user,input.chatId,input.messages);
+ return {provider,messages,currentImage:true};
+}
+module.exports={handle,authorizeVision,prepareInferenceImages};

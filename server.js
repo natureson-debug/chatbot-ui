@@ -853,6 +853,9 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
         res.once("finish", releaseChatAdmission);
         res.once("close", releaseChatAdmission);
 
+        const inferenceRequestId = require('node:crypto').randomUUID();
+        let diagnosticProviderId = null;
+        let providerFailureDiagnostic = null;
         try {
             let selectedConnection = await connections.selected();
             let provider = selectedConnection;
@@ -905,6 +908,7 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
                     return;
                 }
             }
+            diagnosticProviderId = provider.id;
             if(['openai-responses','deepseek-chat'].includes(provider.adapter)){
                 const token=getSessionToken(req);
                 await require('./core/openai-http').serve({db,req,res,user,provider,input:clientRequest,providers,authorize:()=>getSessionUser(db,token)?.id===user.id});
@@ -924,11 +928,13 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
 
             if(clientRequest.messages.some(m=>typeof m?.content!=='string'))throw Error('Use authorized image references');
             if(clientRequest.messages.some(m=>require('./core/image-attachments').references(m.content).length)){
-                if(clientRequest.useTools)throw Error('Image tool execution is not qualified');
-                provider=await require('./core/image-routes').authorizeVision(connections,providers,clientRequest.selection);
-                selectedConnection=provider;
-                clientRequest.messages=await require('./core/image-attachments').getImages(db).expand(user.id,clientRequest.chatId,clientRequest.messages);
-                if(getAuthenticatedUser(req)?.id!==user.id)throw Error('Session expired');
+                const preparedImages=await require('./core/image-routes').prepareInferenceImages({input:clientRequest,user:user.id,connections,providers,images:require('./core/image-attachments').getImages(db)});
+                if(preparedImages.currentImage){
+                    provider=preparedImages.provider;
+                    selectedConnection=provider;
+                    clientRequest.messages=preparedImages.messages;
+                    if(getAuthenticatedUser(req)?.id!==user.id)throw Error('Session expired');
+                }
             }
             if (clientRequest.messages.some(m=>typeof m?.content==='string'&&m.content.includes('[Chatbot attachment:'))) clientRequest.messages=await require('./core/attachments').expand(user.id,clientRequest.messages,false);
             let extensionConfig;
@@ -957,15 +963,22 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
                     if(typeof final.content!=='string'||!final.content.trim())throw Error('No final tool answer');
                     emit({choices:[{delta:{content:final.content},finish_reason:'stop'}],telemetry:final.telemetry});if(!res.destroyed)res.end('data: [DONE]\n\n');return;
                 }
-                const inferenceCorrelationId=require('node:crypto').randomUUID();
                 const upstream = await providers.chat(provider, clientRequest, {signal:controller.signal,onDiagnostics:diagnostic=>{
-                    const stage=['credential_resolution','transport','upstream_http','streaming'].includes(diagnostic?.stage)?diagnostic.stage:'unknown';
-                    const status=Number.isInteger(diagnostic?.httpStatus)&&diagnostic.httpStatus>=100&&diagnostic.httpStatus<=599?diagnostic.httpStatus:undefined;
-                    console.warn('INFERENCE_PROVIDER_FAILURE',JSON.stringify({providerId:provider.id,requestId:inferenceCorrelationId,stage,...(status===undefined?{}:{httpStatus:status})}));
+                    providerFailureDiagnostic={
+                        stage:diagnostic?.stage,
+                        httpStatus:diagnostic?.httpStatus,
+                        errorCode:diagnostic?.errorCode
+                    };
                 }});
 
                 if (!upstream.ok) {
                     await upstream.body?.cancel();
+                    require('./core/inference-diagnostics').logInferenceFailure({
+                        providerId:diagnosticProviderId,
+                        requestId:inferenceRequestId,
+                        error:{code:'PROVIDER_UPSTREAM_HTTP_REJECTED'},
+                        diagnostic:{stage:'upstream_http',httpStatus:upstream.status,errorCode:'PROVIDER_UPSTREAM_HTTP_REJECTED'}
+                    });
                     const errorText = "Inference service rejected the request";
 
                     if (!res.destroyed) {
@@ -1004,7 +1017,7 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
 
             } catch (error) {
                 if (!controller.signal.aborted) {
-                    console.error("INFERENCE_REQUEST_FAILED");
+                    require('./core/inference-diagnostics').logInferenceFailure({providerId:diagnosticProviderId,requestId:inferenceRequestId,error,diagnostic:providerFailureDiagnostic});
 
                     if (!res.destroyed) {
                         if (!res.headersSent) {
@@ -1023,7 +1036,7 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
             }
 
         } catch (error) {
-            console.error("INFERENCE_REQUEST_FAILED");
+            require('./core/inference-diagnostics').logInferenceFailure({providerId:diagnosticProviderId,requestId:inferenceRequestId,error,diagnostic:providerFailureDiagnostic});
 
             if (!res.headersSent) {
                 res.writeHead(500, {

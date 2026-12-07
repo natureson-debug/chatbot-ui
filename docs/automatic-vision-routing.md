@@ -62,6 +62,28 @@ No new schema or migration. MP-08D.2's existing routing_preferences column must 
 be activated through the normal startup mechanism before using this feature.
 Production services and data were untouched by implementation and validation.
 
+## MP-09A.3F–3I inference regression corrections
+
+The inference route now emits a sanitized `INFERENCE_REQUEST_FAILED` record with
+provider ID, request correlation ID, failure stage, recognized error code, optional
+upstream HTTP status, exception type, and repository-relative source frames. Exception
+messages, raw stacks, prompts, response bodies, headers, and credentials are excluded.
+Credential-resolution, transport, upstream HTTP, streaming, and unexpected application
+failures remain distinguishable. This replaced generic catch logging that discarded
+failure context.
+
+Text-only follow-ups no longer treat an image reference anywhere in submitted history
+as a new vision request. Historical references are still checked against the owning
+user, conversation, bound attachment record, and persisted user message. These checks
+do not load image bytes. The four-image and 20 MiB limits remain in force when images
+are expanded for vision inference; they no longer reject text-only history validation.
+Current image requests retain vision authorization and attachment expansion checks.
+
+The operator reports that all five live GUI regression checks passed, including
+text-only use, historical-image follow-up, current-image vision routing, and attachment
+security. This is operator-confirmed acceptance; no production restart, configuration
+change, or database change was performed for these corrections.
+
 ## Operator-confirmed production GUI acceptance (MP-08D.3A.5)
 
 The operator confirmed the live GUI sequence: a text request used local llama.cpp with

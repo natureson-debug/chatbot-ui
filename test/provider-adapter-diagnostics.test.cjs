@@ -17,14 +17,14 @@ test('request construction matches configured llama endpoint, model, auth presen
 
 test('credential resolution failure is categorized without exposing backend error',async()=>{
  const events=[],adapter=createAdapter({secret:async()=>{throw Error('C:\\private\\key-file synthetic-secret');},fetchImpl:async()=>{throw Error('must not send');},onDiagnostics:e=>events.push(e)});
- await assert.rejects(adapter.chat(connection,input),{code:'PROVIDER_CREDENTIAL_RESOLUTION_FAILED'});assert.deepEqual(events,[{stage:'credential_resolution'}]);assert(!JSON.stringify(events).includes('private'));
+ await assert.rejects(adapter.chat(connection,input),{code:'PROVIDER_CREDENTIAL_RESOLUTION_FAILED'});assert.deepEqual(events,[{stage:'credential_resolution',errorCode:'PROVIDER_CREDENTIAL_RESOLUTION_FAILED'}]);assert(!JSON.stringify(events).includes('private'));
 });
 
 test('transport and upstream HTTP failures are distinguished and sanitized',async()=>{
  const transportEvents=[],transport=createAdapter({secret:async()=> 'synthetic-secret',fetchImpl:async()=>{throw Error('private endpoint and secret');}});
- await assert.rejects(transport.chat(connection,input,{onDiagnostics:e=>transportEvents.push(e)}),{code:'PROVIDER_TRANSPORT_FAILED'});assert.deepEqual(transportEvents,[{stage:'transport'}]);
+ await assert.rejects(transport.chat(connection,input,{onDiagnostics:e=>transportEvents.push(e)}),{code:'PROVIDER_TRANSPORT_FAILED'});assert.deepEqual(transportEvents,[{stage:'transport',errorCode:'PROVIDER_TRANSPORT_FAILED'}]);
  const httpEvents=[],rejected=createAdapter({secret:async()=> 'synthetic-secret',fetchImpl:async()=>Response.json({error:'private response body'}, {status:401})});
- await assert.rejects(rejected.chat(connection,input,{onDiagnostics:e=>httpEvents.push(e)}),{code:'PROVIDER_UPSTREAM_HTTP_REJECTED'});assert.deepEqual(httpEvents,[{stage:'upstream_http',httpStatus:401}]);assert(!JSON.stringify(httpEvents).includes('private'));
+ await assert.rejects(rejected.chat(connection,input,{onDiagnostics:e=>httpEvents.push(e)}),{code:'PROVIDER_UPSTREAM_HTTP_REJECTED'});assert.deepEqual(httpEvents,[{stage:'upstream_http',httpStatus:401,errorCode:'PROVIDER_UPSTREAM_HTTP_REJECTED'}]);assert(!JSON.stringify(httpEvents).includes('private'));
 });
 
 test('stream parsing failures are categorized without recording response content',async()=>{
@@ -33,5 +33,5 @@ test('stream parsing failures are categorized without recording response content
   return Response.json({});
  }});
  const response=await adapter.chat(connection,input,{onDiagnostics:e=>events.push(e)});await assert.rejects(response.text(),/Provider stream unavailable/);
- assert.deepEqual(events,[{stage:'streaming'}]);assert(!JSON.stringify(events).includes('synthetic'));
+ assert.deepEqual(events,[{stage:'streaming',errorCode:'PROVIDER_STREAM_FAILED'}]);assert(!JSON.stringify(events).includes('synthetic'));
 });
