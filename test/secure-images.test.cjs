@@ -4,6 +4,9 @@ const {DatabaseSync}=require('node:sqlite');
 const {createCanvas}=require('@napi-rs/canvas');
 const {createImages,bind}=require('../core/image-attachments');
 const {decode}=require('../core/image-codec');
+test('system image-input policy defaults on, supports explicit off and fails closed on invalid values',()=>{
+ const policy=require('../core/image-policy');assert.equal(policy.enabled({}),true);assert.equal(policy.enabled({CHATBOT_IMAGE_INPUT_ENABLED:'true'}),true);assert.equal(policy.enabled({CHATBOT_IMAGE_INPUT_ENABLED:'0'}),false);assert.equal(policy.enabled({CHATBOT_IMAGE_INPUT_ENABLED:'false'}),false);assert.equal(policy.enabled({CHATBOT_IMAGE_INPUT_ENABLED:'unexpected'}),false);
+});
 const canvas=createCanvas(4,3);canvas.getContext('2d').fillRect(0,0,4,3);
 const png=canvas.toBuffer('image/png');
 function fixture(t,options={}){
@@ -64,10 +67,13 @@ test('legacy attachment endpoint cannot bypass bound image deletion',async()=>{
 test('image preview removal and restoration remain reference-only',()=>{
  const source=fs.readFileSync(path.join(__dirname,'../public/app.js'),'utf8');assert(source.includes('URL.revokeObjectURL(previewUrl)'));assert(source.includes("thumbnail.src='/api/images/'+refs[0][1]"));assert(source.includes("if (isImage && !globalThis.chatCapabilities?.imageAllowed())"));assert(!source.includes('console.log("Attachment ready:"'));
 });
-test('authenticated image HTTP handler uploads and retrieves, denies other users and stale session',async t=>{
+test('authenticated upload is independent of routing; availability is system-gated and ownership remains enforced',async t=>{
  const {store}=fixture(t),{handle}=require('../core/image-routes');const response=()=>({writeHead(n,h){this.status=n;this.headers=h;},end(body){this.body=body;}});
  const req={method:'POST',url:'/api/images',headers:{host:'localhost','origin':'http://localhost','x-chatbot-action':'extensions'},async *[Symbol.asyncIterator](){yield JSON.stringify({name:'test.png',chatId:'c',base64:png.toString('base64'),selection:{providerId:'p',model:'m'}});}};
- const res=response();let checked=false;await handle(req,res,{user:{id:'u'},authorize:()=>true,images:store,vision:async()=>{checked=true;}});assert.equal(res.status,201);assert(checked);const id=JSON.parse(res.body).id;
+ const res=response();let routingCalls=0;await handle(req,res,{user:{id:'u'},authorize:()=>true,images:store,imageInputEnabled:()=>true,vision:async()=>{routingCalls++;throw Error('must not route on upload');}});assert.equal(res.status,201);assert.equal(routingCalls,0);const id=JSON.parse(res.body).id;
+ const availability=response();await handle({method:'GET',url:'/api/images/availability'},availability,{user:{id:'u'},authorize:()=>true,images:store,imageInputEnabled:()=>true});assert.equal(availability.status,200);assert.equal(JSON.parse(availability.body).imageInputAvailable,true);
+ const disabled=response();await handle(req,disabled,{user:{id:'u'},authorize:()=>true,images:store,imageInputEnabled:()=>false});assert.equal(disabled.status,403);assert.equal(JSON.parse(disabled.body).code,'IMAGE_INPUT_DISABLED');
+ const unauthorized=response();await handle({method:'GET',url:'/api/images/availability'},unauthorized,{user:{id:'u'},authorize:()=>false,images:store});assert.equal(unauthorized.status,401);
  for(const user of ['u','v']){const r=response();await handle({method:'GET',url:'/api/images/'+id},r,{user:{id:user},authorize:()=>true,images:store});assert.equal(r.status,user==='u'?200:400);if(user==='u')assert.equal(r.headers['Content-Type'],'image/png');}
  const stale=response();await handle({method:'GET',url:'/api/images/'+id},stale,{user:{id:'u'},authorize:()=>false,images:store});assert.equal(stale.status,400);
  const anonymous=response();await handle(req,anonymous,{user:null});assert.equal(anonymous.status,401);

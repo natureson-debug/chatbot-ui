@@ -240,7 +240,7 @@ if(req.url==='/api/images'||req.url.startsWith('/api/images/')){
  const token=getSessionToken(req),user=getAuthenticatedUser(req);
  const images=require('./core/image-attachments').getImages(db);
  const authorize=()=>!!user&&getSessionUser(db,token)?.id===user.id;
- await require('./core/image-routes').handle(req,res,{user,authorize,images,vision:async s=>(await require('./core/vision-routing').select({db,user:user.id,connections,providers,selection:s,authorize}))?.provider||require('./core/image-routes').authorizeVision(connections,providers,s)});return;
+ await require('./core/image-routes').handle(req,res,{user,authorize,images});return;
 }
 if (req.url.startsWith('/api/attachments') || req.url.startsWith('/api/admin/extensions') || req.url === '/api/extensions') {
     const originalToken=getSessionToken(req), user=getAuthenticatedUser(req);
@@ -316,8 +316,7 @@ if(req.method==='GET' && req.url.split('?')[0]==='/api/ai/capabilities'){
   user,authenticate:()=>getSessionUser(db,token),read:()=>connections.read(),
   legacy:()=>buildLegacyProvider(),
   permitted:c=>!['openai-responses','deepseek-chat'].includes(c.adapter)||require('./core/openai-usage').forProvider(c.adapter==='deepseek-chat'?'deepseek':'openai').settings(db).enabled===1,
-  imagePath:c=>providers.usable(c).vision,
-  automaticVision:selection=>require('./core/vision-routing').select({db,user:user.id,connections,providers,selection,authorize:()=>getSessionUser(db,token)?.id===user.id})
+  imagePath:c=>providers.usable(c).vision
  });return;
 }
 if (req.method === "GET" && req.url === "/api/ai/models") {
@@ -865,7 +864,16 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
             }
 
             const clientRequest = JSON.parse(body);
-            if(require('./core/vision-routing').currentImage(clientRequest)&&require('./core/vision-routing').preferences(db,user.id).enabled){
+            const containsImage=require('./core/vision-routing').currentImage(clientRequest);
+            if(containsImage&&!require('./core/image-policy').enabled()){
+                res.writeHead(403,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:'Image input is disabled by system configuration',code:'IMAGE_INPUT_DISABLED'}));return;
+            }
+            const autoVisionEnabled=containsImage&&require('./core/vision-routing').preferences(db,user.id).enabled;
+            if(containsImage&&!autoVisionEnabled){
+                try{await require('./core/image-routes').authorizeVision(connections,providers,clientRequest.selection);}
+                catch{res.writeHead(409,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:'Automatic vision routing is disabled. Select a verified vision model or enable automatic vision routing in your preferences.',code:'VISION_AUTOMATIC_ROUTING_DISABLED'}));return;}
+            }
+            if(autoVisionEnabled){
                 const token=getSessionToken(req),authorize=()=>getSessionUser(db,token)?.id===user.id;
                 const controller=new AbortController(),disconnect=()=>controller.abort();res.once('close',disconnect);
                 try{
@@ -877,7 +885,7 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
                     let skills;
                     if(clientRequest.skillIds?.length){const extensions=require('./core/extensions');skills=extensions.activateSkills((await extensions.read()).skills,clientRequest.skillIds,user.id);}
                     await require('./core/vision-response').serve({db,req,res,user:user.id,input:clientRequest,routed,providers,authorize,images,skills});
-                }catch(e){if(!res.destroyed){res.writeHead(409,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:'Automatic vision routing unavailable. Check preferences or manually select a verified vision model. Fallback requiring confirmation is not performed.',code:/^(VISION_|NO_ELIGIBLE_|SESSION_)/.test(e.code||'')?e.code:'VISION_ROUTING_UNAVAILABLE'}));}}
+                }catch(e){if(!res.destroyed){const code=/^(VISION_|NO_ELIGIBLE_|SESSION_)/.test(e.code||'')?e.code:'VISION_PROVIDER_UNAVAILABLE';const messages={VISION_ROUTING_DISABLED:'Automatic vision routing is disabled.',VISION_NO_ELIGIBLE_MODEL_CONFIGURED:'No eligible vision model is configured in your routing priorities.',VISION_PROVIDER_NOT_AUTHORIZED:'Configured vision providers are not authorized for automatic routing.',VISION_PROVIDER_UNAVAILABLE:'An authorized vision provider is currently unavailable.',VISION_CAPABILITY_NOT_VERIFIED:'Vision capability has not been verified for the configured model.',VISION_FALLBACK_CONFIRMATION_REQUIRED:'A fallback vision model requires confirmation; no image was sent.',VISION_FALLBACK_DISABLED:'The configured fallback policy prevents switching to another vision model.',VISION_AUTOMATIC_ROUTING_DISABLED:'Automatic vision routing is disabled.',SESSION_EXPIRED:'Your session expired. Sign in and retry.'};res.writeHead(409,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:messages[code]||'Automatic vision routing is unavailable. Your image remains attached to the conversation for retry.',code}));}}
                 finally{controller.abort();res.off('close',disconnect);}return;
             }
             if (clientRequest.selection !== undefined) {
@@ -949,7 +957,12 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
                     if(typeof final.content!=='string'||!final.content.trim())throw Error('No final tool answer');
                     emit({choices:[{delta:{content:final.content},finish_reason:'stop'}],telemetry:final.telemetry});if(!res.destroyed)res.end('data: [DONE]\n\n');return;
                 }
-                const upstream = await providers.chat(provider, clientRequest, {signal:controller.signal});
+                const inferenceCorrelationId=require('node:crypto').randomUUID();
+                const upstream = await providers.chat(provider, clientRequest, {signal:controller.signal,onDiagnostics:diagnostic=>{
+                    const stage=['credential_resolution','transport','upstream_http','streaming'].includes(diagnostic?.stage)?diagnostic.stage:'unknown';
+                    const status=Number.isInteger(diagnostic?.httpStatus)&&diagnostic.httpStatus>=100&&diagnostic.httpStatus<=599?diagnostic.httpStatus:undefined;
+                    console.warn('INFERENCE_PROVIDER_FAILURE',JSON.stringify({providerId:provider.id,requestId:inferenceCorrelationId,stage,...(status===undefined?{}:{httpStatus:status})}));
+                }});
 
                 if (!upstream.ok) {
                     await upstream.body?.cancel();

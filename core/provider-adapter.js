@@ -26,6 +26,7 @@ function usable(c){
 }
 
 function createAdapter({fetchImpl,secret=credential,onDiagnostics}={}){
+ const reportFailure=(callback,stage,httpStatus)=>{try{(callback||onDiagnostics)?.({stage,...(httpStatus===undefined?{}:{httpStatus})});}catch{}};
  const discover=require('./model-capabilities').createDiscovery();
  const capabilities=(c,model,options={})=>discover(c,model,{fetchImpl:transport(c),secret,signal:options.signal});
  const transport=c=>fetchImpl||createCloudFetch({allowPrivate:c.privateNetwork===true,allowLoopback:require('./connections').isLoopback(new URL(c.endpoint).hostname),allowHttp:new URL(c.endpoint).protocol==='http:'&&(c.allowInsecureHttp===true||require('./connections').isLoopback(new URL(c.endpoint).hostname))});
@@ -48,30 +49,33 @@ function createAdapter({fetchImpl,secret=credential,onDiagnostics}={}){
   return body;
  }
 
- async function request(c,resource,{signal,body,timeout=120000,returnResponse=false,native=false}={}){
+ async function request(c,resource,{signal,body,timeout=120000,returnResponse=false,native=false,onDiagnostics:diagnostics}={}){
+  const notify=event=>reportFailure(diagnostics,event.stage,event.httpStatus);
+  let key;
+  try{key=await secret(c);}catch{notify({stage:'credential_resolution'});const error=Error('Provider credential unavailable');error.code='PROVIDER_CREDENTIAL_RESOLUTION_FAILED';throw error;}
+  const headers={'Content-Type':'application/json'};
+  if(key){if(c.adapter==='anthropic-messages')headers['x-api-key']=key;else if(c.adapter==='gemini-native')headers['x-goog-api-key']=key;else headers.Authorization='Bearer '+key;}
+  if(c.adapter==='anthropic-messages')headers['anthropic-version']='2023-06-01';
+  const bounded=timeout===null?null:AbortSignal.timeout(timeout);
+  let response;
   try{
-   const key=await secret(c);
-   const headers={'Content-Type':'application/json'};
-   if(key){if(c.adapter==='anthropic-messages')headers['x-api-key']=key;else if(c.adapter==='gemini-native')headers['x-goog-api-key']=key;else headers.Authorization='Bearer '+key;}
-   if(c.adapter==='anthropic-messages')headers['anthropic-version']='2023-06-01';
-   const bounded=timeout===null?null:AbortSignal.timeout(timeout);
    const base=c.adapter==='llama.cpp'?(()=>{const u=new URL(c.endpoint);const p=u.pathname.replace(/\/$/,'');if(!p.endsWith('/v1'))u.pathname=(p||'')+'/v1';return u.href.replace(/\/$/,'');})():c.endpoint.replace(/\/$/,'');
-   const r=await transport(c)(native?ollamaStream.nativeEndpoint(c.endpoint,resource):base+'/'+resource,{
+   response=await transport(c)(native?ollamaStream.nativeEndpoint(c.endpoint,resource):base+'/'+resource,{
     method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,redirect:'error',
     signal:signal&&bounded?AbortSignal.any([signal,bounded]):signal||bounded||undefined
    });
-   if(!r.ok&&!returnResponse){await r.body?.cancel();throw Error('Provider request failed');}
-   return r;
-  }catch{throw Error('Provider request unavailable');}
+  }catch{notify({stage:'transport'});const error=Error('Provider transport unavailable');error.code='PROVIDER_TRANSPORT_FAILED';throw error;}
+  if(!response.ok&&!returnResponse){const status=Number.isInteger(response.status)?response.status:null;await response.body?.cancel().catch(()=>{});notify({stage:'upstream_http',httpStatus:status});const error=Error('Provider rejected the request');error.code='PROVIDER_UPSTREAM_HTTP_REJECTED';throw error;}
+  return response;
  }
 
- async function chat(c,input,{signal,onProgress,beforeSend,maxOutputTokens}={}){
+ async function chat(c,input,{signal,onProgress,beforeSend,maxOutputTokens,onDiagnostics:diagnostics}={}){
   if(!modelConfig.ready(c))throw Error('Native inference adapter is not implemented yet');
   if(['openai-responses','deepseek-chat'].includes(c.adapter)){
    // Revalidate even direct adapter callers; never trust client-supplied approval.
    const validated=require('./connections').validate({version:1,revision:0,defaultId:c.id,connections:[c]}).connections[0];
    const selected=modelConfig.select(validated,c.model);
-   return require(c.adapter==='deepseek-chat'?'./deepseek-chat':'./openai-responses').chat(selected,input,{fetchImpl:transport(selected),secret,signal,onDiagnostics,onProgress,beforeSend,maxOutputTokens});
+   return require(c.adapter==='deepseek-chat'?'./deepseek-chat':'./openai-responses').chat(selected,input,{fetchImpl:transport(selected),secret,signal,onDiagnostics:diagnostics||onDiagnostics,onProgress,beforeSend,maxOutputTokens});
   }
   validateMessages(c,input);
   const body=buildChatBody(c,input);
@@ -79,10 +83,11 @@ function createAdapter({fetchImpl,secret=credential,onDiagnostics}={}){
   if(c.adapter==='ollama'){
    const messages=body.messages.map(m=>typeof m.content==='string'?m:{role:m.role,content:m.content.filter(p=>p.type==='text').map(p=>p.text).join('\n'),images:m.content.filter(p=>p.type==='image_url').map(p=>p.image_url.url.split(',')[1])});
    const options={};if(body.temperature!==undefined)options.temperature=body.temperature;if(body.max_tokens!==undefined)options.num_predict=body.max_tokens;
-   const response=await request(c,'',{signal,body:{model:body.model,messages,stream:true,think:false,options},timeout,native:true});
-   return ollamaStream.toSse(response,()=>contextTelemetry.observe(c,{fetchImpl:transport(c),secret,signal}));
+   const response=await request(c,'',{signal,body:{model:body.model,messages,stream:true,think:false,options},timeout,native:true,onDiagnostics:diagnostics});
+   return ollamaStream.toSse(response,()=>contextTelemetry.observe(c,{fetchImpl:transport(c),secret,signal}),()=>reportFailure(diagnostics,'streaming'));
   }
-  return completionMetrics.stream(await request(c,'chat/completions',{signal,body,returnResponse:c.legacy===true,timeout}),()=>contextTelemetry.observe(c,{fetchImpl:transport(c),secret,signal}));
+  const response=await request(c,'chat/completions',{signal,body,returnResponse:c.legacy===true,timeout,onDiagnostics:diagnostics});
+  return completionMetrics.stream(response,()=>contextTelemetry.observe(c,{fetchImpl:transport(c),secret,signal}),()=>reportFailure(diagnostics,'streaming'));
  }
 
  async function complete(c,input,{signal}={}){

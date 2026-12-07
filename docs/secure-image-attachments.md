@@ -23,6 +23,7 @@ remain applicable.
 Configuration (environment, no provider changes):
 - `CHATBOT_IMAGE_MAX_BYTES`: default/hard ceiling 10 MiB; may be lowered.
 - `CHATBOT_IMAGE_QUOTA_BYTES`: default 100 MiB per user; maximum 1 GiB.
+- `CHATBOT_IMAGE_INPUT_ENABLED`: defaults to `true`; set to `false` or `0` to disable image selection and uploads. This controls application availability only, not model eligibility.
 - 100 retained image records per user; deleting records still count until removed.
 - At most two image decoders concurrently per backend.
 - Dimensions: at most 8192 per axis and 16 million pixels.
@@ -38,7 +39,15 @@ without upgrading/installing packages. Native decoder security is still a depend
 worker memory limits are not an OS sandbox or a native-allocation hard limit.
 
 POST `/api/images` uses existing session and same-origin checks, conversation ownership
-and server-side Ollama metadata verification. GET/DELETE `/api/images/:id` enforce owner
+and the system image-input setting. It does not perform provider discovery or routing.
+Vision adapter, provider authorization, availability, capability and fallback checks run
+when the Chat request is submitted. If routing fails, bound image references remain in
+conversation history for retry; no image is forwarded unless execution eligibility passes.
+Routing responses use stable codes such as `VISION_AUTOMATIC_ROUTING_DISABLED`,
+`VISION_NO_ELIGIBLE_MODEL_CONFIGURED`, `VISION_PROVIDER_NOT_AUTHORIZED`,
+`VISION_PROVIDER_UNAVAILABLE`, `VISION_CAPABILITY_NOT_VERIFIED`, and
+`VISION_FALLBACK_CONFIRMATION_REQUIRED`.
+GET/DELETE `/api/images/:id` enforce owner
 and lifecycle state. Upload responses contain opaque IDs, never storage paths. Message
 content contains `[Chatbot image: UUID]`, not base64. Retrieval after reopening uses
 authenticated thumbnails. Images pending after failed message persistence expire;

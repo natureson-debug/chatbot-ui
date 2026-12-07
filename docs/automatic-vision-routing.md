@@ -30,9 +30,15 @@ There is no confirmation bypass token or dialog in this milestone. Users must re
 preferences or disable routing and choose a manual model. Removed priorities are
 retained for decision ordering so they cannot silently bypass fallback consent.
 
-The image picker can show `Image (automatic vision)` when the server finds an eligible
-candidate; the selected model's capability badges still describe that selected model.
-Upload and inference recheck eligibility independently; the picker is not authority.
+Image input availability is controlled by the application-level
+`CHATBOT_IMAGE_INPUT_ENABLED` setting, independently of selected-model capability
+metadata, freshness, provider connectivity, or automatic-route discovery. The
+authenticated availability endpoint controls the picker; upload authorization and
+image validation remain server-side. Vision adapter support, provider authorization,
+availability, verified capability, and fallback policy are evaluated when the image
+message is submitted. The picker is not authority and does not promise that an
+execution route is currently available. A failed route leaves the bound image
+available in conversation history for retry.
 
 ## Persistence and retry safety
 
@@ -54,5 +60,14 @@ default is preserved. Persistent switching and post-task dialogs remain MP-08D.3
 
 No new schema or migration. MP-08D.2's existing routing_preferences column must already
 be activated through the normal startup mechanism before using this feature.
-Production services and data were untouched. Mocked transport tests are not live
-image recognition or authenticated desktop/mobile GUI acceptance; both remain unverified.
+Production services and data were untouched by implementation and validation.
+
+## Operator-confirmed production GUI acceptance (MP-08D.3A.5)
+
+The operator confirmed the live GUI sequence: a text request used local llama.cpp with
+`qwen:latest`; an image request was automatically routed to MacMini Ollama with
+Qwen3 VL 4B; and the following text request returned to the original llama.cpp model.
+The image picker was available without changing the selected conversation model.
+This is operator-reported production acceptance, not a live test performed by this
+implementation session. No production restart, configuration change, or database
+change was performed for this finalization.

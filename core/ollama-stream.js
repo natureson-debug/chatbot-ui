@@ -22,7 +22,7 @@ function nativeEndpoint(endpoint, resource = 'api/chat') {
  return url.href;
 }
 
-function toSse(response, contextObservation = async()=>({contextUsedTokens:null,contextCapacityTokens:null})) {
+function toSse(response, contextObservation = async()=>({contextUsedTokens:null,contextCapacityTokens:null}), onFailure=()=>{}) {
  const reader = response.body.getReader(), decoder = new TextDecoder('utf-8', {fatal:true}), encoder = new TextEncoder();
  let buffer = '', ended = false, released = false;
  const release = async () => { if (!released) { released = true; try { await reader.cancel(); } finally { reader.releaseLock(); } } };
@@ -46,7 +46,7 @@ function toSse(response, contextObservation = async()=>({contextUsedTokens:null,
     }
     if (done && !ended) throw Error();
    }
-  } catch { throw Error('Provider stream unavailable'); }
+  } catch { try{onFailure();}catch{} throw Error('Provider stream unavailable'); }
   finally { await release(); }
  }
  const iterator = events();

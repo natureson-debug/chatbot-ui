@@ -82,7 +82,7 @@ async function readSelectedAttachment(chatId,selection) {
     if (/\.txt$/i.test(file.name)) return {name:file.name,content:await file.text()};
     const base64=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onerror=()=>reject(Error('Attachment read failed'));reader.onload=()=>resolve(reader.result.split(',')[1]);reader.readAsDataURL(file);});
     const response=await fetch(isImage?'/api/images':'/api/attachments',{method:'POST',headers:{'Content-Type':'application/json','X-Chatbot-Action':'extensions'},body:JSON.stringify({name:file.name,base64,...(isImage?{chatId,selection}: {})})});
-    if(!response.ok)throw Error(isImage?'Image upload failed. Check format, size, quota and verified model vision support.':'Unsupported attachment or extraction failed');const item=await response.json();
+    if(!response.ok)throw Error(isImage?'Image upload failed. Check the system image-input setting, format, size, quota and conversation access.':'Unsupported attachment or extraction failed');const item=await response.json();
     return {name:item.name,content:'[Chatbot '+(isImage?'image':'attachment')+': '+item.id+']'};
 }
 

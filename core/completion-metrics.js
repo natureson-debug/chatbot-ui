@@ -13,7 +13,7 @@ function normalize(chunk, previous = {}) {
  if(out.generationSpeed===null&&out.generatedTokens!==null&&out.generationSeconds>0)out.generationSpeed=out.generatedTokens/out.generationSeconds;
  return out;
 }
-function stream(response, contextObservation = async()=>({contextUsedTokens:null,contextCapacityTokens:null})) {
+function stream(response, contextObservation = async()=>({contextUsedTokens:null,contextCapacityTokens:null}), onFailure=()=>{}) {
  if(!response.ok || !response.body)return response;
  const reader=response.body.getReader(),decoder=new TextDecoder('utf-8',{fatal:true}),encoder=new TextEncoder();
  let buffer='',data=[],metrics={},ended=false;
@@ -31,7 +31,7 @@ function stream(response, contextObservation = async()=>({contextUsedTokens:null
     }
     if(done){if(data.length)yield* dispatch();if(!ended)throw Error();}
    }
-  }catch{throw Error('Provider stream unavailable');}
+  }catch{try{onFailure();}catch{}throw Error('Provider stream unavailable');}
   finally{try{await reader.cancel();}finally{reader.releaseLock();}}
  }
  async function* dispatch(){
