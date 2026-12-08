@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "chatbotHome": "C:\\AI",
+  "databasePath": "C:\\AI\\chatbot-ui\\data\\chatbot.db",
+  "storageMode": "legacy-windows",
+  "port": 3000,
+  "routingFreeProviders": ["mac-mini-ollama"],
+  "imageInputEnabled": true
+}

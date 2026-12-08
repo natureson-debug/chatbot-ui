@@ -59,12 +59,18 @@ function parseSlots(value) {
         slots
     };
 }
-function readGpu() {
+function readGpu({environment,execFileImpl=execFile}={}) {
     return new Promise((resolve,reject)=>{
         // Fixed executable and arguments, no shell/PATH lookup or browser-supplied options.
-        execFile('C:\\Windows\\System32\\nvidia-smi.exe',GPU_ARGS,
-            {windowsHide:true,shell:false,timeout:2500,maxBuffer:32768,encoding:'utf8'},
-            (error,stdout)=>error?reject(Error('GPU_UNAVAILABLE')):resolve(stdout));
+        const options={windowsHide:true,shell:false,timeout:2500,maxBuffer:32768,encoding:'utf8'};
+        if(environment!==undefined)options.env=environment;
+        execFileImpl('C:\\Windows\\System32\\nvidia-smi.exe',GPU_ARGS,options,(error,stdout,stderrOutput)=>{
+            if(!error){resolve(stdout);return;}
+            const failure=Error('GPU_UNAVAILABLE');
+            const detail=String([stdout,stderrOutput,error.stderr].filter(Boolean).join('\n'));
+            failure.diagnosticCode=error.code==='ETIMEDOUT'?'ETIMEDOUT':error.code==='ENOENT'?'ENOENT':error.code==='EACCES'?'EACCES':error.killed?'PROCESS_KILLED':/failed to initialize NVML/i.test(detail)?'NVML_INITIALIZATION_FAILED':/driver\/library version mismatch/i.test(detail)?'NVML_VERSION_MISMATCH':/could(?: not|n't) communicate with the NVIDIA driver/i.test(detail)?'NVIDIA_DRIVER_COMMUNICATION_FAILED':/no devices were found/i.test(detail)?'NO_DEVICES':Number.isInteger(error.code)?`NONZERO_EXIT_${error.code}`:'PROCESS_FAILED';
+            reject(failure);
+        });
     });
 }
 function createTelemetry({request,gpu=readGpu,now=()=>performance.now(),timestamp=()=>new Date().toISOString()}={}) {
@@ -111,4 +117,4 @@ function getAdminTelemetry() {
     if(!sampler)sampler=createTelemetry({request:require('./llama-client').readTelemetryResource});
     return sampler();
 }
-module.exports={getAdminTelemetry,createTelemetry,parseGpu,parseMetrics,parseSlots};
+module.exports={getAdminTelemetry,createTelemetry,parseGpu,parseMetrics,parseSlots,readGpu};

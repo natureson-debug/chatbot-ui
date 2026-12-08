@@ -1,6 +1,6 @@
 ﻿'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const {parseGpu,parseMetrics,parseSlots,createTelemetry}=require('../core/admin-telemetry');
+const {parseGpu,parseMetrics,parseSlots,readGpu,createTelemetry}=require('../core/admin-telemetry');
 const csv='GPU-abc-123, NVIDIA RTX 3090, 595.95, 12, 6000, 24576, 42, 99.4, 350\n';
 const response=(value,status=200)=>({status,text:JSON.stringify(value)});
 const request=async r=>r==='/health'?response({status:'ok'}):r==='/v1/models'?response({data:[{id:'model.gguf'}]}):r==='/props'?response({default_generation_settings:{n_ctx:32768,prompt:'DO_NOT_EXPOSE'},total_slots:1,chat_template:'PRIVATE'}):r==='/slots'?response([{id:0,is_processing:true,n_ctx:32768,n_prompt_tokens:286,prompt:'DO_NOT_EXPOSE'}]):{status:200,text:'llamacpp:predicted_tokens_seconds 12.5\nllamacpp:tokens_predicted_total 45\nprivate_prompt 999'};
@@ -37,5 +37,10 @@ test('NVIDIA execution is async, fixed-path, shell-free and bounded',async()=>{
  const module={exports:{}};let command,args,options;
  vm.runInNewContext(fs.readFileSync(require.resolve('../core/admin-telemetry'),'utf8'),{module,require(name){if(name==='node:child_process')return {execFile(c,a,o,cb){command=c;args=a;options=o;queueMicrotask(()=>cb(null,csv));}};return require(name);}});
  const s=await module.exports.createTelemetry({request})();assert.equal(s.gpu.state,'available');assert.equal(command,'C:\\Windows\\System32\\nvidia-smi.exe');assert.equal(options.shell,false);assert.equal(options.windowsHide,true);assert.equal(options.timeout,2500);assert.equal(options.maxBuffer,32768);assert.equal(args.length,2);assert(args[0].startsWith('--query-gpu='));
+});
+test('GPU collector passes an explicitly constructed environment without changing command policy',async()=>{
+ const environment={SystemRoot:'C:\\Windows',PATH:'C:\\Windows\\System32'},expected='synthetic,csv';let options;
+ const output=await readGpu({environment,execFileImpl:(command,args,opts,callback)=>{options=opts;queueMicrotask(()=>callback(null,expected));}});
+ assert.equal(output,expected);assert.equal(options.env,environment);assert.equal(options.shell,false);assert.equal(options.timeout,2500);assert.equal(options.windowsHide,true);
 });
 test('slot observations use the fixed bounded authenticated telemetry reader',async()=>{const module={exports:{}};let url;vm.runInNewContext(fs.readFileSync(require.resolve('../core/llama-client'),'utf8'),{module,Buffer,URL,AbortSignal,fetch:async u=>{url=String(u);return new Response('[]');},require:n=>n==='fs'?{readFileSync:()=> 'synthetic-key'}:{LLAMA_URL:'http://127.0.0.1:8080/v1/chat/completions',API_KEY_FILE:'synthetic'}});const result=await module.exports.readTelemetryResource('/slots');assert.equal(url,'http://127.0.0.1:8080/slots');assert.equal(result.status,200);assert.equal(result.text,'[]');});
