@@ -136,6 +136,22 @@ if (!messageColumns.some((column) => column.name === "display_content")) {
         throw new Error("Invalid stored chat revision");
     }
 }
+// chat-model-selection-v1: additive, transactional and idempotent. Existing
+// explicit user defaults are copied once; NULL keeps legacy app-default behavior.
+{
+    const columns = db.prepare('PRAGMA table_info(chats)').all();
+    const hadSelection = columns.some(column => column.name === 'model_selection');
+    if (!hadSelection) db.exec('ALTER TABLE chats ADD COLUMN model_selection TEXT');
+    if (!columns.some(column => column.name === 'model_selection_revision')) {
+        db.exec(`ALTER TABLE chats ADD COLUMN model_selection_revision INTEGER NOT NULL DEFAULT 0
+            CHECK (typeof(model_selection_revision)='integer' AND model_selection_revision BETWEEN 0 AND 9007199254740991)`);
+    }
+    if (!hadSelection) {
+        db.exec(`UPDATE chats SET model_selection=(
+            SELECT us.model_selection FROM user_settings AS us WHERE us.user_id=chats.user_id
+        ) WHERE model_selection IS NULL AND user_id IS NOT NULL`);
+    }
+}
  // Additive OpenAI reliability/accounting migration; legacy rows stay unspecified.
  const responseColumns=db.prepare('PRAGMA table_info(messages)').all();
  if(!responseColumns.some(c=>c.name==='response_status'))db.exec('ALTER TABLE messages ADD COLUMN response_status TEXT');

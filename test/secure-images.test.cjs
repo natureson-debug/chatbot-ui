@@ -27,7 +27,7 @@ test('owner/chat checks, binding rollback, one image, bound deletion and restora
  db.exec('BEGIN IMMEDIATE');const mid=db.prepare("INSERT INTO messages(chat_id,role,content) VALUES('c','user',?)").run(content).lastInsertRowid;bind(db,'u','c',mid,'user',content);db.exec('COMMIT');await assert.rejects(store.remove('u',a.id));
  assert.throws(()=>bind(db,'u','c',mid,'user',content+'\n'+content));
  const expanded=await store.expand('u','c',[{role:'user',content}]);assert(expanded[0].content[1].image_url.url.startsWith('data:image/png;base64,'));assert.equal(db.prepare('SELECT content FROM messages').get().content,content);
- await assert.rejects(store.expand('v','c',[{role:'user',content}]));await assert.rejects(store.expand('u','d',[{role:'user',content}]));
+ await assert.rejects(store.expand('v','c',[{role:'user',content}]),{code:'IMAGE_ATTACHMENT_UNAVAILABLE'});await assert.rejects(store.expand('u','d',[{role:'user',content}]),{code:'IMAGE_ATTACHMENT_UNAVAILABLE'});
  db.prepare('DELETE FROM chats WHERE id=?').run('c');await store.cleanup();assert.equal(db.prepare('SELECT COUNT(*) n FROM image_attachments').get().n,0);await assert.rejects(store.get('u',a.id));
 });
 test('quotas reserve before decode, expired uploads cleaned, failed deletion retried',async t=>{
@@ -64,8 +64,11 @@ test('legacy attachment endpoint cannot bypass bound image deletion',async()=>{
  const {handle}=require('../core/extension-routes');const res={writeHead(n){this.status=n;},end(){}};
  await handle({url:'/api/attachments/11111111-1111-1111-1111-111111111111',method:'DELETE'},res,{user:{id:'u'},revalidate:()=>true,imageManaged:()=>true});assert.equal(res.status,400);
 });
-test('image preview removal and restoration remain reference-only',()=>{
- const source=fs.readFileSync(path.join(__dirname,'../public/app.js'),'utf8');assert(source.includes('URL.revokeObjectURL(previewUrl)'));assert(source.includes("thumbnail.src='/api/images/'+refs[0][1]"));assert(source.includes("if (isImage && !globalThis.chatCapabilities?.imageAllowed())"));assert(!source.includes('console.log("Attachment ready:"'));
+test('image preview removal, restoration and request-limit errors remain user-facing and reference-only',()=>{
+ const source=fs.readFileSync(path.join(__dirname,'../public/app.js'),'utf8');assert(source.includes('URL.revokeObjectURL(previewUrl)'));assert(source.includes("thumbnail.src='/api/images/'+refs[0][1]"));assert(source.includes("if (isImage && !globalThis.chatCapabilities?.imageAllowed())"));assert(source.includes('A request can include at most four images.'));assert(source.includes('Combined image data exceeds the 20 MiB request limit.'));assert(source.includes('One or more images are unavailable for this conversation. Reattach them and retry.'));assert(!source.includes('console.log("Attachment ready:"'));
+});
+test('Chat reports omitted historical images without implying they were sent',()=>{
+ const source=fs.readFileSync(path.join(__dirname,'../public/app.js'),'utf8');assert(source.includes("X-Chat-Historical-Images-Excluded"));assert(source.includes('historical image${excludedHistoricalImageCount===1?'));assert(source.includes('the model did not receive those images.'));
 });
 test('authenticated upload is independent of routing; availability is system-gated and ownership remains enforced',async t=>{
  const {store}=fixture(t),{handle}=require('../core/image-routes');const response=()=>({writeHead(n,h){this.status=n;this.headers=h;},end(body){this.body=body;}});

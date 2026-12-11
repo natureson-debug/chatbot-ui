@@ -8,9 +8,10 @@ function fixture() {
   availability:p=>({...p,state:'available',checkedAt:new Date(now).toISOString()}),
   capabilities:(c,m)=>({providerId:c.id,model:m,checkedAt:new Date(now).toISOString(),capabilities:Object.fromEntries(['text','vision','tools','documents'].map(k=>[k,{state:'verified',scope:k==='documents'?'application':'native'}]))}) };
 }
-test('text retains default, explicit task classification and no mutation',()=>{
+test('text honors ordered priorities before default and does not mutate selection',()=>{
  const f=fixture(), before=JSON.stringify(f.config), selection=JSON.stringify(f.defaultModel);
- const r=decide({...f,priorities:{text:[pair(2)]}});assert.deepEqual(r.selected,pair(1));assert.equal(r.fallbackUsed,false);
+ const r=decide({...f,priorities:{text:[pair(2)]}});assert.deepEqual(r.selected,pair(2));assert.equal(r.fallbackUsed,false);
+ assert.deepEqual(decide({...f}).selected,pair(1));
  assert.equal(JSON.stringify(f.config),before);assert.equal(JSON.stringify(f.defaultModel),selection);
  assert.equal(classify({hasImage:true,task:'coding'}),'vision');assert.equal(classify({task:'coding'}),'coding');assert.equal(classify({task:'bogus'}),null);
 });

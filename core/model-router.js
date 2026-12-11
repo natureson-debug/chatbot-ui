@@ -40,8 +40,9 @@ function decide({ config, legacy = null, defaultModel = null, request = {}, prio
     if (!Array.isArray(preferred) || preferred.length > 100 || preferred.some(p => !identity(p))) {
         return { ...result, reason: 'invalid-priorities' };
     }
-    // General text keeps the conversation default first. Other tasks use explicit order.
-    const ordered = task === 'text' ? [defaultModel, ...preferred] : [...preferred, defaultModel];
+    // Explicit text preferences are ordered first; the conversation default is
+    // the final candidate, available only under the caller's fallback policy.
+    const ordered = [...preferred, defaultModel];
     const candidates = ordered.filter(identity).filter((p, i, a) => a.findIndex(v => same(v, p)) === i);
     const fresh = (at, ttl) => Number.isFinite(Date.parse(at)) && now >= Date.parse(at) && now - Date.parse(at) < ttl;
     for (const candidate of candidates) {

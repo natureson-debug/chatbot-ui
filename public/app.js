@@ -252,6 +252,10 @@ async function reconcileConversation(chatId) {
             if (chatStore.activeChatId === chatId) {
                 chatStore.activeChatId = Object.keys(chatStore.chats)[0] ?? null;
                 messages = chatStore.activeChatId ? chatStore.chats[chatStore.activeChatId].messages : [];
+                if (chatStore.activeChatId) {
+                    const activeId = chatStore.activeChatId;
+                    globalThis.chatModelSelector?.selectConversation(chatStore.chats[activeId].modelSelection, () => chatStore.activeChatId === activeId);
+                }
                 if (chatStore.activeChatId) restoreChat(); else chat.innerHTML = "";
             }
             renderChatList();
@@ -374,6 +378,71 @@ function addMessage(role, content = "", mount = true) {
     }
 
     return {container, text, telemetry, thinking, reasoning, notice, roleLabel};
+}
+
+function waitForFallbackApproval(challenge, message, generation) {
+    return new Promise(resolve => {
+        const panel = document.createElement('section');
+        panel.className = 'text-fallback-approval';
+        panel.setAttribute('role', 'group');
+        panel.setAttribute('aria-label', 'Approve model fallback');
+        const title = document.createElement('strong');
+        title.textContent = 'Preferred model unavailable';
+        const preferred = document.createElement('p');
+        preferred.textContent = `${challenge.preferred.providerName} / ${challenge.preferred.model} — unavailable`;
+        const alternative = document.createElement('p');
+        alternative.textContent = `Proposed alternative: ${challenge.alternative.providerName} / ${challenge.alternative.model}`;
+        const cost = document.createElement('p');
+        cost.textContent = `Execution: ${challenge.executionCost}`;
+        const controls = document.createElement('div');
+        controls.className = 'text-fallback-approval-actions';
+        const approve = document.createElement('button');
+        approve.type = 'button';
+        approve.textContent = 'Switch & Continue';
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.textContent = 'Cancel Request';
+        let settled = false;
+        const clearPanel = () => {
+            panel.remove();
+            if (generation.fallbackApprovalPanel === panel) generation.fallbackApprovalPanel = null;
+        };
+        const cleanup = () => generation.controller.signal.removeEventListener('abort', onAbort);
+        const finish = value => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve({ approved: value, clearPanel });
+        };
+        const cancelOnServer = () => fetch('/api/chat/fallback-approval/cancel', {
+            method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Chatbot-Action': 'fallback-approval' },
+            body: JSON.stringify({ id: challenge.id, chatId: generation.chatId })
+        }).catch(() => {});
+        const onAbort = () => {
+            void cancelOnServer();
+            clearPanel();
+            finish(false);
+        };
+        approve.addEventListener('click', () => {
+            approve.disabled = true;
+            cancel.disabled = true;
+            cost.textContent = 'Approval submitted; checking current eligibility…';
+            finish(true);
+        }, { once: true });
+        cancel.addEventListener('click', async () => {
+            approve.disabled = true;
+            cancel.disabled = true;
+            clearPanel();
+            finish(false);
+            void cancelOnServer();
+        }, { once: true });
+        controls.append(approve, cancel);
+        panel.append(title, preferred, alternative, cost, controls);
+        message.container.appendChild(panel);
+        generation.fallbackApprovalPanel = panel;
+        generation.controller.signal.addEventListener('abort', onAbort, { once: true });
+        if (generation.controller.signal.aborted) onAbort();
+    });
 }
 
 function addCodeCopyButtons(messageElement) {
@@ -603,11 +672,15 @@ function renderChatList() {
 
                     currentChat.scrollTop =
                     chat.scrollTop;
+
                     
                     chatStore.activeChatId = chatId;
 
                         messages =
                             chatStore.chats[chatId].messages;
+
+                        globalThis.chatModelSelector?.selectConversation(chatStore.chats[chatId].modelSelection,
+                            () => chatStore.activeChatId === chatId && !!chatStore.chats[chatId]);
 
                         renderChatList();
 
@@ -679,6 +752,9 @@ deleteChatAction.addEventListener("click", async () => {
         renderChatList();
 
         if (chatStore.activeChatId) {
+            const selectedChatId = chatStore.activeChatId;
+            globalThis.chatModelSelector?.selectConversation(chatStore.chats[selectedChatId].modelSelection,
+                () => chatStore.activeChatId === selectedChatId);
             restoreChat();
         } else {
             chat.innerHTML = "";
@@ -761,6 +837,12 @@ async function sendMessage() {
     const responseChatId = chatStore.activeChatId;
     const originChat = chatStore.chats[responseChatId];
     if (!originChat || originChat.lifecyclePending) return;
+    await chatModelSelectionSaveQueue;
+    if (chatStore.activeChatId !== responseChatId || chatStore.chats[responseChatId] !== originChat) return;
+    if (chatModelSelectionSaveError) {
+        await notifyChatOperation('error', 'Model selection unavailable', 'The conversation model was not saved. Reload or select the model again before sending.');
+        return;
+    }
     if (!Number.isSafeInteger(originChat.serverRevision) || originChat.serverRevision < 0) {
         await reconcileConversation(responseChatId);
         return;
@@ -883,7 +965,7 @@ try {
         assistantMessage.telemetry;
     let responseTelemetry = null;
     let responseIdentity = {};
-    let serverPersistence=false,responseStatus='interrupted';
+    let serverPersistence=false,responseStatus='interrupted',excludedHistoricalImageCount=0;
     let generationContextLimit = contextLimit;
 
     let assistantText = "";
@@ -893,43 +975,83 @@ try {
     try {
         if (isOriginVisible()) statusText.textContent = "Generating...";
 
-        const response = await fetch("/api/chat", {
+        const requestPayload = {
+            messages: [
+                { role: "system", content: generationSettings.systemPrompt },
+                ...requestHistory
+            ],
+            chatId: responseChatId, expectedRevision: generation.expectedRevision,
+            modelSelectionRevision: originChat.modelSelectionRevision,
+            selection: selectedModel ?? null,
+            enable_thinking: thinkingEnabled,
+            temperature: generationSettings.temperature,
+            max_tokens: generationSettings.maxTokens,
+            skillIds: extensionSelection.skillIds,
+            useTools: extensionSelection.useTools,
+            ...(selectedModel ? { selection: selectedModel } : {})
+        };
+        let response = await fetch("/api/chat", {
             method: "POST",
 
             headers: {
                 "Content-Type": "application/json"
             },
 
-            body: JSON.stringify({
-                messages: [
-                    {
-                        role: "system",
-                        content: generationSettings.systemPrompt
-                    },
-                    ...requestHistory
-                ],
-                chatId:responseChatId,expectedRevision:generation.expectedRevision,
-                enable_thinking: thinkingEnabled,
-                temperature: generationSettings.temperature,
-                max_tokens: generationSettings.maxTokens,
-                skillIds: extensionSelection.skillIds,
-                useTools: extensionSelection.useTools,
-                ...(selectedModel ? {selection:selectedModel} : {})
-            }),
+            body: JSON.stringify(requestPayload),
             signal: generation.controller.signal,
         });
 
         if (!generationIsValid(generation)) return;
+        if (response.status === 409) {
+            let fallbackBody = null;
+            try { fallbackBody = await response.clone().json(); } catch {}
+            if (fallbackBody?.code === 'TEXT_FALLBACK_CONFIRMATION_REQUIRED' && fallbackBody.approval) {
+                const approval = await waitForFallbackApproval(fallbackBody.approval, assistantMessage, generation);
+                if (!generationIsValid(generation)) return;
+                if (!approval.approved) {
+                    assistantMessage.notice.textContent = 'Request cancelled before inference.';
+                    return;
+                }
+                try {
+                    response = await fetch('/api/chat', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', 'X-Chatbot-Action': 'fallback-approval' },
+                        body: JSON.stringify({ ...requestPayload, fallbackApprovalId: fallbackBody.approval.id }),
+                        signal: generation.controller.signal
+                    });
+                } catch (error) {
+                    approval.clearPanel();
+                    throw error;
+                }
+                approval.clearPanel();
+                if (!generationIsValid(generation)) return;
+                if (response.status === 409) {
+                    const result = await response.json().catch(() => ({}));
+                    throw new Error(result.error || 'The approved alternative is no longer available. Retry the request.');
+                }
+            }
+        }
         if (!response.ok) {
-            throw new Error(
-                await response.text()
-            );
+            let failure = null;
+            try { failure = await response.clone().json(); } catch {}
+            const imageMessages = {
+                IMAGE_COUNT_LIMIT_EXCEEDED: 'A request can include at most four images.',
+                IMAGE_PAYLOAD_LIMIT_EXCEEDED: 'Combined image data exceeds the 20 MiB request limit.',
+                IMAGE_ATTACHMENT_UNAVAILABLE: 'One or more images are unavailable for this conversation. Reattach them and retry.'
+            };
+            if (imageMessages[failure?.code]) {
+                const error = new Error(imageMessages[failure.code]);
+                error.code = failure.code;
+                throw error;
+            }
+            throw new Error(await response.text());
         }
 
         if (!generationIsValid(generation)) return;
         const requestModel = response.headers?.get?.("X-Chat-Model");
         serverPersistence=response.headers?.get?.('X-Chat-Persistence')==='server';
-        if(response.headers?.get?.('X-Chat-Routing')==='post-task-preference-deferred-default-preserved')void notifyChatOperation('info','Temporary vision model','Your selected model is preserved. Keep-specialized and post-task confirmation behavior are not implemented yet.');
+        const excludedImages=response.headers?.get?.('X-Chat-Historical-Images-Excluded');
+        if(excludedImages&&/^[1-9]\d{0,3}$/.test(excludedImages))excludedHistoricalImageCount=Number(excludedImages);
         if (requestModel) { try { assistantMessage.roleLabel.textContent = decodeURIComponent(requestModel); } catch {} }
         const requestProvider = response.headers?.get?.("X-Chat-Provider");
         if(requestModel){try{responseIdentity={model:decodeURIComponent(requestModel),provider:requestProvider?decodeURIComponent(requestProvider):''};assistantMessage.roleLabel.textContent=[responseIdentity.provider,responseIdentity.model].filter(Boolean).join(' / ');}catch{}}
@@ -991,19 +1113,24 @@ try {
         } else if (!assistantText.trim()) {
             assistantMessage.notice.textContent = "No final answer was returned.";
         }
+        if(excludedHistoricalImageCount){
+            const note=`${excludedHistoricalImageCount} historical image${excludedHistoricalImageCount===1?' was':'s were'} omitted from this request. Earlier message text remains in context; the model did not receive those images.`;
+            assistantMessage.notice.textContent=[assistantMessage.notice.textContent,note].filter(Boolean).join(' ');
+        }
         if (isOriginVisible()) statusText.textContent = "Connected";
     } catch (error) {
         if (!generationIsValid(generation)) return;
         const cancelled = error.name === "AbortError";
+        const imageFailure = ['IMAGE_COUNT_LIMIT_EXCEEDED','IMAGE_PAYLOAD_LIMIT_EXCEEDED','IMAGE_ATTACHMENT_UNAVAILABLE'].includes(error.code);
         responseStatus=cancelled?'cancelled':['failed','incomplete','interrupted','cancelled'].includes(error.responseStatus)?error.responseStatus:'interrupted';
         assistantMessage.notice.textContent = cancelled
             ? "Generation stopped. The response may be incomplete."
-            : "Response interrupted: " + error.message;
+            : imageFailure ? error.message : "Response interrupted: " + error.message;
         if (!cancelled) {
             globalThis.ChatbotNotifications?.show({
                 severity: "error",
-                title: "Response interrupted",
-                message: "The response could not be completed. Check the conversation for any partial response.",
+                title: imageFailure ? "Image request unavailable" : "Response interrupted",
+                message: imageFailure ? error.message : "The response could not be completed. Check the conversation for any partial response.",
                 details: {
                     status: ['failed', 'incomplete', 'interrupted'].includes(error.responseStatus)
                         ? error.responseStatus
@@ -1079,7 +1206,7 @@ async function saveUserSettings() {
         temperature: Number(temperatureInput.value),
         maxTokens: Number(maxTokensInput.value),
         thinking: thinkingToggle.checked,
-        modelSelection: globalThis.chatModelSelector?.capture() ?? null
+        modelSelection: globalThis.chatModelSelector?.captureDefault() ?? null
     };
 
     const save = userSettingsSaveQueue.then(async () => {
@@ -1111,6 +1238,40 @@ async function saveUserSettings() {
     userSettingsSaveQueue = save;
     return save;
 }
+
+globalThis.saveUserSettings = saveUserSettings;
+
+let chatModelSelectionSaveQueue = Promise.resolve();
+let chatModelSelectionSaveError = null;
+async function saveActiveConversationModelSelection(selection) {
+    const chatId = chatStore.activeChatId, target = chatStore.chats[chatId];
+    if (!chatId || !target || target.lifecyclePending) return;
+    const normalized = selection ? { providerId: selection.providerId, model: selection.model } : null;
+    const save = chatModelSelectionSaveQueue.then(async () => {
+        const response = await fetch(`/api/chats/${encodeURIComponent(chatId)}/model-selection`, {
+            method: 'PATCH', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Chatbot-Action': 'chat-model-selection' },
+            body: JSON.stringify({ modelSelection: normalized, expectedSelectionRevision: target.modelSelectionRevision })
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            if (response.status === 409 && Number.isSafeInteger(result.modelSelectionRevision)) {
+                target.modelSelection = result.modelSelection;
+                target.modelSelectionRevision = result.modelSelectionRevision;
+                if (chatStore.activeChatId === chatId) globalThis.chatModelSelector?.selectConversation(target.modelSelection, () => chatStore.activeChatId === chatId);
+            }
+            throw new Error(result.error || 'Conversation model selection could not be saved.');
+        }
+        target.modelSelection = result.modelSelection;
+        target.modelSelectionRevision = result.modelSelectionRevision;
+        chatModelSelectionSaveError = null;
+    });
+    chatModelSelectionSaveQueue = save.catch(error => {
+        chatModelSelectionSaveError = error;
+        if (chatStore.activeChatId === chatId) void notifyChatOperation('warning', 'Model selection not saved', error.message);
+    });
+    return chatModelSelectionSaveQueue;
+}
+globalThis.saveActiveConversationModelSelection = saveActiveConversationModelSelection;
 
 systemPromptBox.addEventListener("change", saveUserSettings);
 themeSelect.addEventListener("change", () => {
@@ -1145,6 +1306,8 @@ newChatButton.addEventListener(
         let newChatId;
         let newChatTitle;
         let serverRevision;
+        let modelSelection;
+        let modelSelectionRevision;
 
 try {
     const response = await fetch("/api/chats", {
@@ -1161,6 +1324,8 @@ try {
     newChatId = createdChat.id;
     newChatTitle = createdChat.title;
     serverRevision = requireServerRevision(createdChat.revision);
+    modelSelection = createdChat.modelSelection ?? null;
+    modelSelectionRevision = requireServerRevision(createdChat.modelSelectionRevision);
 } catch (error) {
         if (epoch !== sessionEpoch) return;
     console.error("Could not create chat:", error);
@@ -1171,11 +1336,15 @@ try {
         chatStore.chats[newChatId] = {
             title: newChatTitle,
             serverRevision,
+            modelSelection,
+            modelSelectionRevision,
             messages: []
         };
 
         chatStore.activeChatId =
             newChatId;
+
+        globalThis.chatModelSelector?.selectConversation(modelSelection, () => chatStore.activeChatId === newChatId);
 
         messages =
             chatStore.chats[newChatId].messages;
@@ -1330,7 +1499,9 @@ async function prepareServerChatStore() {
             title: serverChat.title,
             messages: snapshot.messages,
             serverRevision: snapshot.serverRevision,
-            scrollTop: serverChat.scroll_top ?? 0
+            scrollTop: serverChat.scroll_top ?? 0,
+            modelSelection: serverChat.modelSelection ?? null,
+            modelSelectionRevision: requireServerRevision(serverChat.modelSelectionRevision)
         };
     }
 
@@ -1380,6 +1551,9 @@ async function checkLogin() {
         activeChatId: chatIds[0] ?? null,
         chats: prepared.chats
     };
+
+    if (chatStore.activeChatId) globalThis.chatModelSelector?.selectConversation(chatStore.chats[chatStore.activeChatId].modelSelection,
+        () => epoch === sessionEpoch && chatStore.activeChatId !== null);
 
     messages = chatStore.activeChatId
         ? chatStore.chats[chatStore.activeChatId].messages

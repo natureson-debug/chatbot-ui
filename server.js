@@ -129,6 +129,16 @@ function buildLegacyProvider() {
     }
 }
 
+async function authorizedChatModelCatalog(config) {
+    const legacy = config.defaultId === 'legacy-local' ? buildLegacyProvider() : null;
+    const permitted = entry => {
+        const provider = config.connections.find(connection => connection.id === entry?.providerId) || legacy;
+        return !!provider && (!['openai-responses', 'deepseek-chat'].includes(provider.adapter) ||
+            require('./core/openai-usage').forProvider(provider.adapter === 'deepseek-chat' ? 'deepseek' : 'openai').settings(db).enabled === 1);
+    };
+    return require('./core/chat-models').choices(config, legacy).filter(permitted);
+}
+
 function serveFile(res, filePath) {
     return new Promise((resolve, reject) => {
         try {
@@ -236,6 +246,18 @@ if (req.method === "GET" && req.url === "/api/chats") {
     return;
 }
 
+const chatModelSelectionMatch = /^\/api\/chats\/([^/?]+)\/model-selection$/.exec(req.url);
+if (req.method === 'PATCH' && chatModelSelectionMatch) {
+    const token = getSessionToken(req), user = getSessionUser(db, token);
+    await require('./core/chat-model-selection').createRoute({ db,
+        authenticate: () => getSessionUser(db, token),
+        catalog: async () => authorizedChatModelCatalog(await connections.read()),
+        transaction: withWriteTransaction,
+        revalidate: () => getSessionUser(db, token)?.id === user?.id
+    })(req, res, decodeURIComponent(chatModelSelectionMatch[1]));
+    return;
+}
+
 if(req.url==='/api/images'||req.url.startsWith('/api/images/')){
  const token=getSessionToken(req),user=getAuthenticatedUser(req);
  const images=require('./core/image-attachments').getImages(db);
@@ -339,7 +361,8 @@ if(req.url==='/api/routing-preferences'){
    return !['openai-responses','deepseek-chat'].includes(c.adapter)||require('./core/openai-usage').forProvider(c.adapter==='deepseek-chat'?'deepseek':'openai').settings(db).enabled===1;
   }).map(entry=>{const c=config.connections.find(c=>c.id===entry.providerId)||legacy;
    const profile=require('./core/model-capabilities').cachedCapabilities(c,entry.model);
-   return {providerId:entry.providerId,model:entry.model,name:entry.name,providerName:entry.providerName,adapter:c.adapter,toolPath:providers.usable(require('./core/chat-models').resolve(config,entry,legacy)).tools,capabilities:profile?.capabilities??null};
+    const text=profile?.capabilities?.text?.state==='unsupported'?profile.capabilities.text:{state:'verified',scope:'native',method:'registered-chat-adapter'};
+    return {providerId:entry.providerId,model:entry.model,name:entry.name,providerName:entry.providerName,adapter:c.adapter,toolPath:providers.usable(require('./core/chat-models').resolve(config,entry,legacy)).tools,capabilities:{...(profile?.capabilities??{}),text}};
   });
  }});return;
 }
@@ -415,6 +438,18 @@ if (req.method === "POST" && req.url === "/api/settings") {
 
         const settings = JSON.parse(body);
 
+        if (Object.hasOwn(settings, 'modelSelection')) {
+            const selectionApi = require('./core/chat-model-selection');
+            const existing = getUserSettings(user.id).modelSelection;
+            let choices = [];
+            if (settings.modelSelection !== null && !selectionApi.same(settings.modelSelection, existing)) {
+                choices = await authorizedChatModelCatalog(await connections.read());
+            }
+            const requested = selectionApi.validateDefaultSelection(settings.modelSelection, existing, choices);
+            if (requested === undefined) throw new Error('Model default is not registered and authorized');
+            settings.modelSelection = requested;
+        }
+
         saveUserSettings(user.id, settings);
 
         res.writeHead(200, {
@@ -455,8 +490,14 @@ if (req.method === "POST" && req.url === "/api/chats") {
     }
 
     const chatId = `chat-${require("node:crypto").randomUUID()}`;
-
-    createChat(chatId, "New Chat", user.id);
+    let initialSelection = getUserSettings(user.id).modelSelection;
+    try {
+        const config = await connections.read(), legacy = config.defaultId === 'legacy-local' ? buildLegacyProvider() : null;
+        const appDefault = require('./core/chat-models').defaultChoice(config, legacy);
+        const catalog = await authorizedChatModelCatalog(config);
+        initialSelection = require('./core/chat-model-selection').resolveInitialSelection(initialSelection, appDefault, catalog);
+    } catch { /* A missing provider is represented as the application default. */ }
+    const selectionState = createChat(chatId, "New Chat", user.id, initialSelection);
 
     res.writeHead(201, {
         "Content-Type": "application/json; charset=utf-8",
@@ -465,7 +506,9 @@ if (req.method === "POST" && req.url === "/api/chats") {
     res.end(JSON.stringify({
         id: chatId,
         title: "New Chat",
-        revision: 0
+        revision: 0,
+        modelSelection: selectionState.modelSelection,
+        modelSelectionRevision: selectionState.modelSelectionRevision
     }));
     return;
 }
@@ -827,6 +870,35 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
     }
 }
 
+    if (req.method === 'POST' && req.url === '/api/chat/fallback-approval/cancel') {
+        const user = getAuthenticatedUser(req);
+        if (!user || !require('./core/restart-request').validRestartRequest({ ...req, headers: { ...req.headers,
+            'x-chatbot-action': req.headers['x-chatbot-action'] === 'fallback-approval' ? 'restart-ai' : null } })) {
+            res.writeHead(user ? 403 : 401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ error: 'Fallback approval could not be cancelled', code: 'FALLBACK_APPROVAL_INVALID' }));
+            return;
+        }
+        try {
+            let body = '';
+            for await (const chunk of req) {
+                body += chunk;
+                if (body.length > 128 * 1024) throw Error();
+            }
+            const input = JSON.parse(body);
+            const cancelled = require('./core/text-fallback-approvals').store.cancel(input?.id, {
+                userId: user.id, sessionToken: getSessionToken(req), chatId: input?.chatId
+            });
+            res.writeHead(cancelled ? 200 : 409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify(cancelled ? { cancelled: true } : {
+                error: 'Fallback approval is invalid, expired, or already used', code: 'FALLBACK_APPROVAL_INVALID'
+            }));
+        } catch {
+            res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ error: 'Invalid fallback cancellation request', code: 'FALLBACK_APPROVAL_INVALID' }));
+        }
+        return;
+    }
+
     // Streaming chat proxy
     if (req.method === "POST" && req.url === "/api/chat") {
             const user = getAuthenticatedUser(req);
@@ -854,8 +926,12 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
         res.once("close", releaseChatAdmission);
 
         const inferenceRequestId = require('node:crypto').randomUUID();
+        const requestAbortController = new AbortController();
+        const abortRequestOnClose = () => { if (!res.writableFinished) requestAbortController.abort(); };
+        res.once('close', abortRequestOnClose);
         let diagnosticProviderId = null;
         let providerFailureDiagnostic = null;
+        let textRouting = null;
         try {
             let selectedConnection = await connections.selected();
             let provider = selectedConnection;
@@ -867,14 +943,70 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
             }
 
             const clientRequest = JSON.parse(body);
+            if (typeof clientRequest.chatId === 'string') {
+                const chatSelection = db.prepare('SELECT model_selection,model_selection_revision FROM chats WHERE id=? AND user_id=?')
+                    .get(clientRequest.chatId, user.id);
+                if (!chatSelection) {
+                    res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                    res.end(JSON.stringify({ error: 'Conversation not found', code: 'CHAT_NOT_FOUND' })); return;
+                }
+                let persisted, requested;
+                try {
+                    persisted = chatSelection.model_selection === null ? null : require('./core/chat-model-selection').pair(JSON.parse(chatSelection.model_selection));
+                    requested = clientRequest.selection === undefined || clientRequest.selection === null
+                        ? null : require('./core/chat-model-selection').pair(clientRequest.selection);
+                } catch {}
+                if (persisted === undefined || requested === undefined ||
+                    !Number.isSafeInteger(clientRequest.modelSelectionRevision) ||
+                    clientRequest.modelSelectionRevision !== chatSelection.model_selection_revision ||
+                    !require('./core/chat-model-selection').same(requested, persisted)) {
+                    res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                    res.end(JSON.stringify({ error: 'The conversation model selection changed. Reload the conversation before sending.',
+                        code: 'CHAT_MODEL_SELECTION_STALE', modelSelection: persisted,
+                        modelSelectionRevision: chatSelection.model_selection_revision })); return;
+                }
+                clientRequest.selection = persisted;
+            } else if (clientRequest.selection !== undefined || clientRequest.modelSelectionRevision !== undefined) {
+                res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                res.end(JSON.stringify({ error: 'A saved conversation is required for explicit model selection.', code: 'CHAT_CONTEXT_REQUIRED' })); return;
+            }
+            const fallbackApprovalId = clientRequest.fallbackApprovalId;
+            let fallbackApproval = null;
+            if (fallbackApprovalId !== undefined) {
+                if (typeof fallbackApprovalId !== 'string' || clientRequest.useTools ||
+                    require('./core/vision-routing').currentImage(clientRequest) ||
+                    !require('./core/restart-request').validRestartRequest({ ...req, headers: { ...req.headers,
+                        'x-chatbot-action': req.headers['x-chatbot-action'] === 'fallback-approval' ? 'restart-ai' : null } })) {
+                    res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                    res.end(JSON.stringify({ error: 'Fallback approval is invalid or expired', code: 'FALLBACK_APPROVAL_INVALID' }));
+                    return;
+                }
+                const chat = typeof clientRequest.chatId === 'string'
+                    ? db.prepare('SELECT revision FROM chats WHERE id=? AND user_id=?').get(clientRequest.chatId, user.id) : null;
+                const requestRevision = clientRequest.expectedRevision;
+                const approvals = require('./core/text-fallback-approvals').store;
+                fallbackApproval = chat && Number.isSafeInteger(requestRevision) && requestRevision < Number.MAX_SAFE_INTEGER &&
+                    chat.revision === requestRevision && approvals.reserve(fallbackApprovalId, {
+                    userId: user.id, sessionToken: getSessionToken(req), chatId: clientRequest.chatId, request: clientRequest
+                });
+                if (!fallbackApproval) {
+                    res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                    res.end(JSON.stringify({ error: 'Fallback approval is invalid, expired, or already used', code: 'FALLBACK_APPROVAL_INVALID' }));
+                    return;
+                }
+                const releaseApproval = () => approvals.invalidate(fallbackApprovalId);
+                res.once('finish', releaseApproval);
+                res.once('close', releaseApproval);
+            }
             const containsImage=require('./core/vision-routing').currentImage(clientRequest);
             if(containsImage&&!require('./core/image-policy').enabled()){
                 res.writeHead(403,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:'Image input is disabled by system configuration',code:'IMAGE_INPUT_DISABLED'}));return;
             }
             const autoVisionEnabled=containsImage&&require('./core/vision-routing').preferences(db,user.id).enabled;
+            let manualPreparedImages=null;
             if(containsImage&&!autoVisionEnabled){
-                try{await require('./core/image-routes').authorizeVision(connections,providers,clientRequest.selection);}
-                catch{res.writeHead(409,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:'Automatic vision routing is disabled. Select a verified vision model or enable automatic vision routing in your preferences.',code:'VISION_AUTOMATIC_ROUTING_DISABLED'}));return;}
+                try{manualPreparedImages=await require('./core/image-routes').prepareInferenceImages({input:clientRequest,user:user.id,connections,providers,images:require('./core/image-attachments').getImages(db)});}
+                catch(error){const safe=require('./core/image-attachments').publicError(error.code);if(safe){res.writeHead(safe.status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:safe.error,code:error.code}));return;}res.writeHead(409,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:'Automatic vision routing is disabled. Select a verified vision model or enable automatic vision routing in your preferences.',code:'VISION_AUTOMATIC_ROUTING_DISABLED'}));return;}
             }
             if(autoVisionEnabled){
                 const token=getSessionToken(req),authorize=()=>getSessionUser(db,token)?.id===user.id;
@@ -882,16 +1014,17 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
                 try{
                     if(clientRequest.useTools||!Array.isArray(clientRequest.messages)||clientRequest.messages.some(m=>typeof m?.content!=='string'))throw require('./core/vision-routing').failure('VISION_TOOLS_OR_INPUT_UNSUPPORTED');
                     const images=require('./core/image-attachments').getImages(db);
-                    await images.expand(user.id,clientRequest.chatId,clientRequest.messages);
-                    const routed=await require('./core/vision-routing').select({db,user:user.id,connections,providers,selection:clientRequest.selection,authorize,signal:controller.signal});
+                    const imageContext=await require('./core/image-routes').prepareImageContext({input:clientRequest,user:user.id,images});
+                    const routed=await require('./core/vision-routing').select({db,user:user.id,chatId:clientRequest.chatId,connections,providers,selection:clientRequest.selection,authorize,signal:controller.signal});
                     if(!routed||controller.signal.aborted)throw require('./core/vision-routing').failure('VISION_ROUTING_CHANGED');
                     let skills;
                     if(clientRequest.skillIds?.length){const extensions=require('./core/extensions');skills=extensions.activateSkills((await extensions.read()).skills,clientRequest.skillIds,user.id);}
-                    await require('./core/vision-response').serve({db,req,res,user:user.id,input:clientRequest,routed,providers,authorize,images,skills});
-                }catch(e){if(!res.destroyed){const code=/^(VISION_|NO_ELIGIBLE_|SESSION_)/.test(e.code||'')?e.code:'VISION_PROVIDER_UNAVAILABLE';const messages={VISION_ROUTING_DISABLED:'Automatic vision routing is disabled.',VISION_NO_ELIGIBLE_MODEL_CONFIGURED:'No eligible vision model is configured in your routing priorities.',VISION_PROVIDER_NOT_AUTHORIZED:'Configured vision providers are not authorized for automatic routing.',VISION_PROVIDER_UNAVAILABLE:'An authorized vision provider is currently unavailable.',VISION_CAPABILITY_NOT_VERIFIED:'Vision capability has not been verified for the configured model.',VISION_FALLBACK_CONFIRMATION_REQUIRED:'A fallback vision model requires confirmation; no image was sent.',VISION_FALLBACK_DISABLED:'The configured fallback policy prevents switching to another vision model.',VISION_AUTOMATIC_ROUTING_DISABLED:'Automatic vision routing is disabled.',SESSION_EXPIRED:'Your session expired. Sign in and retry.'};res.writeHead(409,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:messages[code]||'Automatic vision routing is unavailable. Your image remains attached to the conversation for retry.',code}));}}
+                    await require('./core/vision-response').serve({db,req,res,user:user.id,input:clientRequest,routed,providers,connections,authorize,images,skills,
+                        preparedMessages:imageContext.messages,excludedHistoricalImages:imageContext.excludedHistoricalImages});
+                }catch(e){if(!res.destroyed){const attachmentError=require('./core/image-attachments').publicError(e.code);const code=attachmentError?e.code:/^(VISION_|NO_ELIGIBLE_|SESSION_)/.test(e.code||'')?e.code:'VISION_PROVIDER_UNAVAILABLE';const messages={VISION_ROUTING_DISABLED:'Automatic vision routing is disabled.',VISION_NO_ELIGIBLE_MODEL_CONFIGURED:'No eligible vision model is configured in your routing priorities.',VISION_PROVIDER_NOT_AUTHORIZED:'Configured vision providers are not authorized for automatic routing.',VISION_PROVIDER_UNAVAILABLE:'An authorized vision provider is currently unavailable.',VISION_CAPABILITY_NOT_VERIFIED:'Vision capability has not been verified for the configured model.',VISION_FALLBACK_CONFIRMATION_REQUIRED:'A fallback vision model requires confirmation; no image was sent.',VISION_FALLBACK_DISABLED:'The configured fallback policy prevents switching to another vision model.',VISION_AUTOMATIC_ROUTING_DISABLED:'Automatic vision routing is disabled.',SESSION_EXPIRED:'Your session expired. Sign in and retry.'};res.writeHead(attachmentError?.status||409,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:attachmentError?.error||messages[code]||'Automatic vision routing is unavailable. Your image remains attached to the conversation for retry.',code}));}}
                 finally{controller.abort();res.off('close',disconnect);}return;
             }
-            if (clientRequest.selection !== undefined) {
+            if (clientRequest.selection !== undefined && clientRequest.selection !== null) {
                 try {
                     const registry=await connections.read();
                     provider=require('./core/chat-models').resolve(registry,clientRequest.selection,clientRequest.selection?.providerId==='legacy-local'&&registry.defaultId==='legacy-local'?buildLegacyProvider():null);
@@ -902,11 +1035,74 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
             if (!provider) {
                 const registry = await connections.read();
                 if (registry.defaultId === 'legacy-local') provider=buildLegacyProvider();
-                if (!provider) {
-                    res.writeHead(503, {"Content-Type":"application/json"});
-                    res.end(JSON.stringify({error:'Configure an enabled inference provider before chatting',code:'PROVIDER_CONFIGURATION_REQUIRED'}));
+            }
+            if (!containsImage && !clientRequest.useTools && require('./core/vision-routing').preferences(db, user.id).enabled) {
+                const token = getSessionToken(req);
+                const authorize = () => getSessionUser(db, token)?.id === user.id;
+                try {
+                    textRouting = await require('./core/text-routing').select({
+                        db, user: user.id, connections, providers,
+                        legacy: provider?.id === 'legacy-local' ? provider : null,
+                        selection: provider ? { providerId: provider.id, model: provider.model } : null, authorize,
+                        signal: requestAbortController.signal,
+                        approvedFallback: fallbackApproval?.alternative
+                    });
+                    if (fallbackApproval && (textRouting?.decision?.selected?.providerId !== fallbackApproval.alternative.providerId ||
+                        textRouting?.decision?.selected?.model !== fallbackApproval.alternative.model)) {
+                        require('./core/text-fallback-approvals').store.invalidate(fallbackApprovalId);
+                        res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                        res.end(JSON.stringify({ error: 'The approved alternative is no longer eligible. Review the current routing options and retry.', code: 'FALLBACK_APPROVAL_STALE' }));
+                        return;
+                    }
+                    if (textRouting) {
+                        provider = textRouting.provider;
+                        selectedConnection = provider.legacy ? null : provider;
+                    }
+                } catch (error) {
+                    const code = /^TEXT_[A-Z_]+$/.test(error.code || '') ? error.code : 'TEXT_NO_ELIGIBLE_MODEL';
+                    const messages = {
+                        TEXT_PROVIDER_NOT_AUTHORIZED: 'Automatic text routing is not authorized for the configured provider.',
+                        TEXT_PROVIDER_UNAVAILABLE: 'No eligible preferred text provider is currently available.',
+                        TEXT_CAPABILITY_NOT_VERIFIED: 'Text capability is not verified for an eligible configured model.',
+                        TEXT_FALLBACK_CONFIRMATION_REQUIRED: 'The preferred text model is unavailable. Review the eligible alternative before continuing.',
+                        TEXT_FALLBACK_DISABLED: 'The preferred text model is unavailable and the fallback policy prevents switching.',
+                        TEXT_NO_ELIGIBLE_MODEL: 'No eligible text model is available for automatic routing.',
+                        TEXT_ROUTING_CHANGED: 'Routing settings changed during selection. Retry the request.',
+                        TEXT_ROUTING_CANCELLED: 'The text request was cancelled.',
+                        SESSION_EXPIRED: 'Your session expired. Sign in and retry.'
+                    };
+                    if (!res.destroyed) {
+                        let approval = null;
+                        if (code === 'TEXT_FALLBACK_CONFIRMATION_REQUIRED' && !fallbackApproval && error.fallbackApproval) {
+                            const chat = typeof clientRequest.chatId === 'string'
+                                ? db.prepare('SELECT revision FROM chats WHERE id=? AND user_id=?').get(clientRequest.chatId, user.id) : null;
+                            const requestRevision = clientRequest.expectedRevision;
+                            if (chat && Number.isSafeInteger(requestRevision) && requestRevision < Number.MAX_SAFE_INTEGER &&
+                                chat.revision === requestRevision) {
+                                const store = require('./core/text-fallback-approvals').store;
+                                const created = store.create({ userId: user.id, sessionToken: getSessionToken(req),
+                                    chatId: clientRequest.chatId, request: clientRequest,
+                                    preferred: error.fallbackApproval.preferred, alternative: error.fallbackApproval.alternative,
+                                    localNonBillable: error.fallbackApproval.localNonBillable });
+                                if (created) approval = { ...created, preferred: error.fallbackApproval.preferred,
+                                    alternative: error.fallbackApproval.alternative, executionCost: 'local / non-billable' };
+                            }
+                        }
+                        res.writeHead(code === 'SESSION_EXPIRED' ? 401 : 409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                        res.end(JSON.stringify({ error: messages[code] || messages.TEXT_NO_ELIGIBLE_MODEL, code,
+                            ...(approval ? { approval } : {}) }));
+                    }
                     return;
                 }
+            }
+            if (!provider && textRouting) {
+                provider = textRouting.provider;
+                selectedConnection = provider.legacy ? null : provider;
+            }
+            if (!provider) {
+                res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                res.end(JSON.stringify({ error: 'Configure an enabled inference provider before chatting', code: 'PROVIDER_CONFIGURATION_REQUIRED' }));
+                return;
             }
             diagnosticProviderId = provider.id;
             if(['openai-responses','deepseek-chat'].includes(provider.adapter)){
@@ -927,8 +1123,12 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
             }
 
             if(clientRequest.messages.some(m=>typeof m?.content!=='string'))throw Error('Use authorized image references');
+            let inferenceImageContext=manualPreparedImages;
             if(clientRequest.messages.some(m=>require('./core/image-attachments').references(m.content).length)){
-                const preparedImages=await require('./core/image-routes').prepareInferenceImages({input:clientRequest,user:user.id,connections,providers,images:require('./core/image-attachments').getImages(db)});
+                let preparedImages;
+                try{preparedImages=inferenceImageContext||await require('./core/image-routes').prepareInferenceImages({input:clientRequest,user:user.id,connections,providers,images:require('./core/image-attachments').getImages(db)});}
+                catch(error){const safe=require('./core/image-attachments').publicError(error.code);if(!safe)throw error;res.writeHead(safe.status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify({error:safe.error,code:error.code}));return;}
+                inferenceImageContext=preparedImages;
                 if(preparedImages.currentImage){
                     provider=preparedImages.provider;
                     selectedConnection=provider;
@@ -943,15 +1143,38 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
                 if(clientRequest.skillIds?.length)clientRequest.messages=[...extensions.activateSkills(extensionConfig.skills,clientRequest.skillIds,user.id),...clientRequest.messages];
                 if(clientRequest.useTools&&(!selectedConnection||!providers.usable(selectedConnection).tools))throw Error('Selected connection does not support tool calling');
             }
-            const controller = new AbortController();
-
-            const onDisconnect = () => {
-                if (!res.writableFinished) {
-                    controller.abort();
+            if (textRouting && !await textRouting.revalidate()) {
+                res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                res.end(JSON.stringify({ error: 'Routing settings changed during selection. Retry the request.', code: 'TEXT_ROUTING_CHANGED' }));
+                return;
+            }
+            if (typeof clientRequest.chatId === 'string') {
+                const currentSelection = db.prepare('SELECT model_selection,model_selection_revision FROM chats WHERE id=? AND user_id=?')
+                    .get(clientRequest.chatId, user.id);
+                let persisted;
+                try { persisted = currentSelection?.model_selection === null ? null : require('./core/chat-model-selection').pair(JSON.parse(currentSelection?.model_selection)); } catch {}
+                if (!currentSelection || persisted === undefined ||
+                    currentSelection.model_selection_revision !== clientRequest.modelSelectionRevision ||
+                    !require('./core/chat-model-selection').same(persisted, clientRequest.selection)) {
+                    res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                    res.end(JSON.stringify({ error: 'The conversation model changed while preparing the request. Reload and retry.',
+                        code: 'CHAT_MODEL_SELECTION_STALE', modelSelection: persisted,
+                        modelSelectionRevision: currentSelection?.model_selection_revision }));
+                    return;
                 }
-            };
-
-            res.on("close", onDisconnect);
+            }
+            if (fallbackApproval) {
+                const currentChat = db.prepare('SELECT revision FROM chats WHERE id=? AND user_id=?')
+                    .get(clientRequest.chatId, user.id);
+                if (!textRouting || !currentChat || currentChat.revision !== clientRequest.expectedRevision ||
+                    !require('./core/text-fallback-approvals').store.consume(fallbackApprovalId)) {
+                    require('./core/text-fallback-approvals').store.invalidate(fallbackApprovalId);
+                    res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                    res.end(JSON.stringify({ error: 'Fallback approval is no longer valid. Review the current routing options.', code: 'FALLBACK_APPROVAL_STALE' }));
+                    return;
+                }
+            }
+            const controller = requestAbortController;
 
             try {
                 if(clientRequest.useTools){
@@ -996,6 +1219,8 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
                     "X-Chat-Model": encodeURIComponent(selectedConnection?.model || provider.model),
                     "X-Chat-Provider": encodeURIComponent(provider.name),
                     "X-Chat-Context": selectedConnection ? String(selectedConnection.contextLimit ?? "unknown") : "local",
+                    ...(inferenceImageContext?.currentImage && inferenceImageContext.excludedHistoricalImages ? { "X-Chat-Historical-Images-Excluded": String(inferenceImageContext.excludedHistoricalImages) } : {}),
+                    ...(textRouting ? { "X-Chat-Routing": textRouting.notice } : {}),
                     "Cache-Control": "no-cache",
                     "Connection": "keep-alive"
                 });
@@ -1032,7 +1257,7 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
                     }
                 }
             } finally {
-                res.off("close", onDisconnect);
+                res.off("close", abortRequestOnClose);
             }
 
         } catch (error) {

@@ -51,23 +51,17 @@ function getChats(userId) {
         throw new Error("A chat owner is required");
     }
 
-    return db.prepare(`
-        SELECT id, title, scroll_top, revision
+    const rows = db.prepare(`
+        SELECT id, title, scroll_top, revision, model_selection, model_selection_revision
         FROM chats
         WHERE user_id = ?
         ORDER BY rowid
     `).all(userId);
+    return require('./core/chat-model-selection').serializeChats(rows);
 }
 
-function createChat(id, title, userId) {
-    if (typeof userId !== "string" || !userId.trim()) {
-        throw new Error("A chat owner is required");
-    }
-
-    db.prepare(`
-        INSERT INTO chats (id, title, user_id)
-        VALUES (?, ?, ?)
-    `).run(id, title, userId);
+function createChat(id, title, userId, modelSelection) {
+    return require('./core/chat-model-selection').insertChat(db, id, title, userId, modelSelection);
 }
 
 function createMessage(chatId, role, content, telemetry = null, userId, displayContent = null, expectedRevision) {
@@ -303,11 +297,18 @@ function saveUserSettings(
         maxTokens,
         thinking,
         theme,
-        modelSelection = null
+        modelSelection
     }
 ) {
     if (typeof userId !== "string" || !userId.trim()) {
         throw new Error("A user ID is required");
+    }
+
+    // Older settings clients may omit the newer default-model field. Preserve
+    // the stored default instead of treating omission as an explicit reset.
+    if (modelSelection === undefined) {
+        const existing = db.prepare('SELECT model_selection FROM user_settings WHERE user_id=?').get(userId)?.model_selection;
+        modelSelection = existing ? JSON.parse(existing) : null;
     }
 
     if (typeof systemPrompt !== "string") {

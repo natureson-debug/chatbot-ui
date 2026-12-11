@@ -5,8 +5,17 @@ function failure(code){const e=Error(code);e.code=code;return e;}
 function preferences(db,user){const raw=db.prepare('SELECT routing_preferences FROM user_settings WHERE user_id=?').get(user)?.routing_preferences;if(!raw)return prefs.defaults();try{const value=JSON.parse(raw);return prefs.validate(value,Object.values(value.priorities).flat());}catch{return prefs.defaults();}}
 // Explicit operator attestation of non-billable providers, never inferred from URL/adapter.
 function freeProviders(env=process.env){return new Set((env.CHATBOT_ROUTING_FREE_PROVIDERS||'').split(',').map(s=>s.trim()).filter(Boolean));}
-async function select({db,user,connections,providers,selection,authorize,signal,free=freeProviders()}){
- const settings=preferences(db,user);if(!settings.enabled)return null;
+function selectionSnapshot(db,user,chatId){
+ const row=db.prepare('SELECT model_selection,model_selection_revision FROM chats WHERE id=? AND user_id=?').get(chatId,user);
+ if(!row)return null;
+ const raw=row.model_selection;
+ if(raw===null)return {raw,value:null,valid:true,revision:row.model_selection_revision};
+ try{const value=JSON.parse(raw),normalized=require('./chat-model-selection').pair(value);return {raw,value:normalized===undefined?null:normalized,valid:normalized!==undefined,revision:row.model_selection_revision};}
+ catch{return {raw,value:null,valid:false,revision:row.model_selection_revision};}
+}
+async function select({db,user,chatId,connections,providers,selection,authorize,signal,free=freeProviders()}){
+ const settings=preferences(db,user),savedSelection=selectionSnapshot(db,user,chatId);if(!settings.enabled)return null;
+ if(!savedSelection||!savedSelection.valid||!require('./chat-model-selection').same(savedSelection.value,selection))throw failure('VISION_ROUTING_CHANGED');
  const config=structuredClone(await connections.read()),defaultModel=selection??catalog.defaultChoice(config,null);
  const profiles=new Map(),availability=new Map();const key=p=>JSON.stringify([p.providerId,p.model]);
  const candidates=[...settings.priorities.vision,...(defaultModel?[defaultModel]:[])];
@@ -36,8 +45,9 @@ async function select({db,user,connections,providers,selection,authorize,signal,
  if(decision.fallbackUsed&&settings.fallback!=='next-eligible')throw failure(settings.fallback==='ask'?'VISION_FALLBACK_CONFIRMATION_REQUIRED':'VISION_FALLBACK_DISABLED');
  const selected=catalog.resolve(config,decision.selected,null);
  return {provider:{...selected,capabilities:{...selected.capabilities,vision:true}},decision,
-  revalidate:async()=>authorize()&&(await connections.read()).revision===config.revision&&JSON.stringify(preferences(db,user))===JSON.stringify(settings),
-  notice:settings.postTask==='return-default'?'temporary-vision-override':'post-task-preference-deferred-default-preserved'};
+  selectionSnapshot:savedSelection,
+  revalidate:async()=>authorize()&&(await connections.read()).revision===config.revision&&JSON.stringify(preferences(db,user))===JSON.stringify(settings)&&selectionSnapshot(db,user,chatId)?.raw===savedSelection.raw&&selectionSnapshot(db,user,chatId)?.revision===savedSelection.revision,
+  notice:'automatic-vision-routing'};
 }
 function currentImage(input){const last=input.messages?.at(-1);return last?.role==='user'&&require('./image-attachments').references(last.content).length>0;}
 module.exports={select,preferences,freeProviders,currentImage,failure};

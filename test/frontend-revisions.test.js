@@ -15,7 +15,7 @@ function setup(){
  loginScreen:{hidden:true},generating:false,activeGeneration:null,assistantViews:new WeakMap(),controller:null,contextLimit:32768,activeModelName:'Current-Model',
  document:{createElement:t=>new El(t),querySelectorAll:()=>[]},readSelectedAttachment:async()=>null,renderChatList(){},
  loadAiRuntime:async()=>{},saveUserSettings(){},marked:{parse:x=>x},DOMPurify:{sanitize:x=>x},confirm:()=>true,alert(){},
- updateActiveChatTitle(){},updateDeleteChatButtonState(){}};
+ updateActiveChatTitle(){},updateDeleteChatButtonState(){},clearImagePreview(){},notifyChatOperation:async()=>{}};
  for(const name of ['chat','promptBox','sendButton','stopButton','attachmentInput','attachmentName','removeAttachmentButton','systemPromptBox','temperatureInput','maxTokensInput','statusText','thinkingToggle','newChatButton','deleteChatButton'])c[name]=new El();
  c.promptBox.value='hello';c.temperatureInput.value='.7';c.maxTokensInput.value='32';c.messages=c.chatStore.chats.A.messages;
  const calls=[];let inference=0;const fixtures=[delta({reasoning_content:'private'}),delta({content:'answer'}),done];
@@ -53,5 +53,13 @@ test('unknown revision reconciles without inventing zero or launching inference'
 test('Ollama partial metrics persist and restore without context estimates',async()=>{const h=setup();h.c.contextLimit=null;h.fixtures.splice(2,0,'data: '+JSON.stringify({choices:[{delta:{},finish_reason:'stop'}],telemetry:{generatedTokens:40,generationSpeed:20,generationSeconds:2,promptTokens:100,cachedTokens:null,contextTokens:null,contextLimit:null}})+'\n\n');await h.c.sendMessage();assert.equal(h.saves().length,2);const t=h.saves()[1].body.telemetry;assert.equal(t.generatedTokens,40);assert.equal(t.contextTokens,null);assert.equal(t.cachedTokens,null);assert.equal(t.contextLimit,null);assert(h.c.formatPartialTelemetry(t).includes('Context: N/A'));h.c.restoreChat();});
 
 test('model switching captures routing before await and retains conversation history',async()=>{const h=setup();let selection={providerId:'first',model:'one'};h.c.chatModelSelector={capture:()=>structuredClone(selection)};h.c.readSelectedAttachment=async()=>{selection={providerId:'second',model:'two'};return null;};await h.c.sendMessage();const request=h.calls.find(x=>x.url==='/api/chat');assert.equal(request.body.selection.providerId,'first');assert.equal(h.saves().length,2);assert.equal(h.c.chatStore.activeChatId,'A');assert.equal(h.c.messages.at(-1).content,'answer');});
+
+test('routed execution identity and inference statistics persist while conversation selection stays unchanged',async()=>{
+ const h=setup();const prior=h.c.activeModelName;
+ h.c.intercept=url=>url==='/api/chat'?{ok:true,headers:{get:name=>name==='X-Chat-Model'?'qwen3-vl:4b':name==='X-Chat-Provider'?'Mac Mini Ollama':null},body:{getReader:()=>{let i=0;return{read:async()=>i<h.fixtures.length?{value:Buffer.from(h.fixtures[i++]),done:false}:{done:true},cancel:async()=>{},releaseLock(){}}}}}:undefined;
+ h.fixtures.splice(2,0,'data: '+JSON.stringify({choices:[{delta:{},finish_reason:'stop'}],telemetry:{generatedTokens:7,promptTokens:11}})+'\n\n');
+ await h.c.sendMessage();const saved=h.saves().at(-1).body;
+ assert.equal(h.c.activeModelName,prior);assert.equal(saved.telemetry.model,'qwen3-vl:4b');assert.equal(saved.telemetry.provider,'Mac Mini Ollama');assert.equal(saved.telemetry.generatedTokens,7);assert.equal(saved.telemetry.promptTokens,11);
+});
 
 test('context snapshot survives provider switch and history restoration',async()=>{const h=setup();h.fixtures.splice(2,0,'data: '+JSON.stringify({choices:[],telemetry:{generatedTokens:2,contextUsedTokens:null,contextCapacityTokens:32768}})+'\n\n');await h.c.sendMessage();const t=h.saves()[1].body.telemetry;assert.equal(t.contextCapacityTokens,32768);assert.equal(t.contextUsedTokens,null);h.c.contextLimit=4096;h.c.restoreChat();assert(h.c.formatPartialTelemetry(t).includes('N/A / 32,768'));});

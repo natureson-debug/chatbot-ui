@@ -1,6 +1,8 @@
 'use strict';
 const {randomUUID}=require('node:crypto');
 const references=text=>[...String(text).matchAll(/\[Chatbot image: ([a-f0-9-]{36})\]/g)].map(m=>m[1]);
+function imageFailure(code){const error=Error(code);error.code=code;return error;}
+function publicError(code){const values={IMAGE_COUNT_LIMIT_EXCEEDED:{status:413,error:'A request can include at most four images.'},IMAGE_PAYLOAD_LIMIT_EXCEEDED:{status:413,error:'Combined image data exceeds the 20 MiB request limit.'},IMAGE_ATTACHMENT_UNAVAILABLE:{status:400,error:'One or more images are unavailable for this conversation. Reattach them and retry.'}};return values[code]||null;}
 function limits(env=process.env){const number=(key,fallback,max)=>{if(env[key]===undefined)return fallback;const n=Number(env[key]);if(!Number.isSafeInteger(n)||n<1||n>max)throw Error('Invalid image limits');return n;};return {max:number('CHATBOT_IMAGE_MAX_BYTES',10*1024*1024,10*1024*1024),quota:number('CHATBOT_IMAGE_QUOTA_BYTES',100*1024*1024,1024*1024*1024),count:100};}
 function transaction(db,fn){const nested=db.isTransaction;db.exec(nested?'SAVEPOINT image_write':'BEGIN IMMEDIATE');try{const r=fn();db.exec(nested?'RELEASE image_write':'COMMIT');return r;}catch(e){db.exec(nested?'ROLLBACK TO image_write; RELEASE image_write':'ROLLBACK');throw e;}}
 function bind(db,user,chat,message,role,content,now=Date.now()){
@@ -11,8 +13,8 @@ function createImages(db,{storage=require('./attachments'),decode=require('./ima
  let cleaning=null,uploads=0;const active=new Set();
  const owns=(user,chat)=>!!db.prepare('SELECT id FROM chats WHERE id=? AND user_id=?').get(chat,user);
  const row=(user,id)=>db.prepare('SELECT * FROM image_attachments WHERE id=? AND user_id=?').get(id,user);
- function validateReferences(user,chat,messages){if(!Array.isArray(messages)||!owns(user,chat))throw Error('Conversation unavailable');const rows=new Map();
-  for(const m of messages){const ids=references(m?.content);if(!ids.length)continue;if(ids.length!==1||m.role!=='user')throw Error('One image per user message required');const r=row(user,ids[0]);if(!r||r.state!=='bound'||r.chat_id!==chat||!db.prepare('SELECT id FROM messages WHERE id=? AND chat_id=? AND role=? AND content=?').get(r.message_id,chat,'user',m.content))throw Error('Image message unavailable');rows.set(ids[0],r);}
+ function validateReferences(user,chat,messages){if(!Array.isArray(messages)||!owns(user,chat))throw imageFailure('IMAGE_ATTACHMENT_UNAVAILABLE');const rows=new Map();
+  for(const m of messages){const ids=references(m?.content);if(!ids.length)continue;if(ids.length!==1||m.role!=='user')throw imageFailure('IMAGE_ATTACHMENT_UNAVAILABLE');const r=row(user,ids[0]);if(!r||r.state!=='bound'||r.chat_id!==chat||!db.prepare('SELECT id FROM messages WHERE id=? AND chat_id=? AND role=? AND content=?').get(r.message_id,chat,'user',m.content))throw imageFailure('IMAGE_ATTACHMENT_UNAVAILABLE');rows.set(ids[0],r);}
   return rows;
  }
  async function cleanup(){if(cleaning)return cleaning;cleaning=(async()=>{
@@ -31,13 +33,20 @@ function createImages(db,{storage=require('./attachments'),decode=require('./ima
    return {id,name:input.name,mime:'image/png',width:image.width,height:image.height};
   }catch(e){if(id)db.prepare("UPDATE image_attachments SET state='deleting' WHERE id=? AND state='uploading'").run(id);active.delete(id);await cleanup();throw Error('Image upload rejected: invalid content, limits, quota or authorization');}finally{active.delete(id);uploads--;}
  },validateReferences(user,chat,messages){validateReferences(user,chat,messages);return true;},
- async get(user,id,chat){const r=row(user,id);if(!r||!['pending','bound'].includes(r.state)||!owns(user,r.chat_id)||(chat&&r.chat_id!==chat)||(r.state==='pending'&&r.expires_at<=now()))throw Error('Image unavailable');const value=await storage.get(user,r.storage_id);const current=row(user,id);if(!current||!['pending','bound'].includes(current.state)||!owns(user,current.chat_id))throw Error('Image unavailable');return {...value,name:r.name};},
+ async get(user,id,chat){const r=row(user,id);if(!r||!['pending','bound'].includes(r.state)||!owns(user,r.chat_id)||(chat&&r.chat_id!==chat)||(r.state==='pending'&&r.expires_at<=now()))throw imageFailure('IMAGE_ATTACHMENT_UNAVAILABLE');try{const value=await storage.get(user,r.storage_id);const current=row(user,id);if(!current||!['pending','bound'].includes(current.state)||!owns(user,current.chat_id))throw Error();return {...value,name:r.name};}catch{throw imageFailure('IMAGE_ATTACHMENT_UNAVAILABLE');}},
  async remove(user,id){transaction(db,()=>{const r=row(user,id);if(!r||r.state==='bound')throw Error('Bound image cannot be removed');db.prepare("UPDATE image_attachments SET state='deleting' WHERE id=?").run(id);});await cleanup();},
- async expand(user,chat,messages){const rows=validateReferences(user,chat,messages),result=[];let imageCount=0,totalBytes=0;
-  for(const m of messages){const ids=references(m.content);if(!ids.length){result.push(m);continue;}const r=rows.get(ids[0]);if(++imageCount>4||(totalBytes+=r.bytes)>20*1024*1024)throw Error('Image history limit exceeded');const a=await this.get(user,ids[0],chat);result.push({...m,content:[{type:'text',text:m.content.replace(/\[Chatbot image: [a-f0-9-]{36}\]/g,'')},{type:'image_url',image_url:{url:'data:image/png;base64,'+a.base64}}]});}
-  return result;
- }};
+ async prepareInferenceContext(user,chat,messages,{includeIndices=[messages.length-1]}={}){
+  const rows=validateReferences(user,chat,messages),included=new Set(includeIndices),result=[];let imageCount=0,totalBytes=0,excludedHistoricalImages=0;
+  for(let index=0;index<messages.length;index++){const m=messages[index],ids=references(m.content);if(!ids.length){result.push(m);continue;}
+   if(!included.has(index)){excludedHistoricalImages+=ids.length;result.push({...m,content:m.content.replace(/\[Chatbot image: [a-f0-9-]{36}\]/g,'[Historical image omitted from this request context]')});continue;}
+   const r=rows.get(ids[0]);if(++imageCount>4)throw imageFailure('IMAGE_COUNT_LIMIT_EXCEEDED');if(!Number.isSafeInteger(r?.bytes)||r.bytes<1)throw imageFailure('IMAGE_ATTACHMENT_UNAVAILABLE');totalBytes+=r.bytes;if(totalBytes>20*1024*1024)throw imageFailure('IMAGE_PAYLOAD_LIMIT_EXCEEDED');
+   const a=await this.get(user,ids[0],chat);result.push({...m,content:[{type:'text',text:m.content.replace(/\[Chatbot image: [a-f0-9-]{36}\]/g,'')},{type:'image_url',image_url:{url:'data:image/png;base64,'+a.base64}}]});
+  }
+  return {messages:result,excludedHistoricalImages,imageCount,totalBytes};
+ },
+ async expand(user,chat,messages){return (await this.prepareInferenceContext(user,chat,messages)).messages;}
+ };
 }
 const stores=new WeakMap();
 function getImages(db){if(!stores.has(db)){const store=createImages(db);stores.set(db,store);const timer=setInterval(()=>store.cleanup().catch(()=>{}),60000);timer.unref();void store.cleanup().catch(()=>{});}return stores.get(db);}
-module.exports={createImages,getImages,bind,references,limits};
+module.exports={createImages,getImages,bind,references,limits,imageFailure,publicError};

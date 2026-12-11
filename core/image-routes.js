@@ -24,15 +24,20 @@ async function authorizeVision(connections,providers,selection){
  if(caps.capabilities.vision.state!=='verified'||(await connections.read()).revision!==config.revision)throw Error('Vision not verified');
  return {...selected,capabilities:{...selected.capabilities,vision:true}};
 }
+async function prepareImageContext({input,user,images}){
+ if(!Array.isArray(input?.messages))throw Error('Chat messages unavailable');
+ if(typeof images.prepareInferenceContext==='function')return images.prepareInferenceContext(user,input.chatId,input.messages);
+ return {messages:await images.expand(user,input.chatId,input.messages),excludedHistoricalImages:0};
+}
 async function prepareInferenceImages({input,user,connections,providers,images}){
  if(!Array.isArray(input?.messages))throw Error('Chat messages unavailable');
  const hasReferences=input.messages.some(message=>require('./image-attachments').references(message?.content).length>0);
  if(!hasReferences)return {provider:null,messages:input.messages,currentImage:false};
  const currentImage=require('./vision-routing').currentImage(input);
- if(!currentImage){await images.validateReferences(user,input.chatId,input.messages);return {provider:null,messages:input.messages,currentImage:false};}
+ if(!currentImage){await images.validateReferences(user,input.chatId,input.messages);return {provider:null,messages:input.messages,currentImage:false,excludedHistoricalImages:0};}
  if(input.useTools)throw Error('Image tool execution is not qualified');
+ const context=await prepareImageContext({input,user,images});
  const provider=await authorizeVision(connections,providers,input.selection);
- const messages=await images.expand(user,input.chatId,input.messages);
- return {provider,messages,currentImage:true};
+ return {provider,...context,currentImage:true};
 }
-module.exports={handle,authorizeVision,prepareInferenceImages};
+module.exports={handle,authorizeVision,prepareImageContext,prepareInferenceImages};
