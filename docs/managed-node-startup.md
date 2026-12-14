@@ -13,6 +13,9 @@ created and ACL-reviewed separately. The schema pins `C:\AI`, the existing
 allowlist contains registered Ollama provider IDs only. Unknown properties, wrong
 types, other database paths, malformed provider config, and missing provider IDs
 fail closed.
+The optional `shutdownTimeoutSeconds` setting controls how long active HTTP/inference
+requests may drain before their connections are cancelled. It accepts 5–300 seconds
+and defaults to 30 when omitted, so existing runtime configuration files need no edit.
 
 The config file contains no credentials. Existing provider and extension files,
 credential references, local API-key file and protected DPAPI credentials remain at
@@ -100,10 +103,20 @@ window closure or crash can interrupt service. No automatic restart exists.
 
 ## Owned stop, validation and rollback
 
-Stop only with Ctrl+C in this dedicated console. Existing SIGINT handling drains
-requests and closes SQLite. Require successful shutdown and released listener;
-do not close the console or use force termination. This exact foreground wrapper's
-graceful shutdown remains a controlled activation acceptance check.
+Stop only with Ctrl+C in this dedicated console. SIGINT (Ctrl+C), SIGBREAK
+(Ctrl+Break on Windows), and SIGTERM enter the same idempotent shutdown flow. New
+HTTP requests are refused while draining. Active requests get the configured drain
+window; remaining connections are closed at its deadline so request abort handlers
+can cancel provider work. SQLite closes only after HTTP closure, request completion,
+and bounded background cleanup are confirmed. Shutdown logs contain only completion,
+database-close status, and a sanitized reason. Require successful shutdown, process
+exit, and released listener; do not close the console or force-terminate the process.
+
+For routine managed-startup validation, omit `shutdownTimeoutSeconds` and confirm the
+30-second default. A disposable maintenance test may set it to a shorter value (at
+least 5 seconds) to exercise cancellation. Confirm Ctrl+C in the dedicated foreground
+PowerShell console produces sanitized Draining and completion `application-shutdown`
+records and releases the test listener before applying this procedure in production.
 
 Verify identity/account, loopback port 3000, health, existing authentication and
 benchmark admin/non-admin authorization. Do not run benchmarks.
@@ -181,3 +194,13 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -Command "& { & 'C:\AI\c
 The preflight still requires the already approved runtime config, verified database,
 valid provider/extension JSON, credential-reference availability, and a free port.
 It does not start Node or alter persistent execution-policy settings.
+
+### MP09B.1 live acceptance qualification
+
+The operator reported successful managed startup, graceful Ctrl+C shutdown, process
+exit and port release, plus post-restart health and GUI acceptance. SQLite integrity
+was `ok` and foreign-key violations were zero. However, application shutdown
+completion logs were not captured, so completion of every graceful cleanup step is
+not independently confirmed. Treat the live shutdown result as operationally
+accepted but retain this evidence gap; a controlled acceptance should capture the
+sanitized Draining and completion records described above.

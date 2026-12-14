@@ -75,7 +75,8 @@ function createApprovalStore({ now = Date.now, random = randomBytes, ttlMs = TTL
         pending.delete(id);
         return true;
     }
-    return { create, reserve, consume, invalidate, cancel, size: () => pending.size };
+    function clear() { pending.clear(); }
+    return { create, reserve, consume, invalidate, cancel, clear, size: () => pending.size };
 }
 
 const store = createApprovalStore();

@@ -100,13 +100,22 @@ function Read-ChatbotRuntimeConfiguration {
         if (-not (Test-ChatbotAbsoluteWindowsPath $Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'invalid' }
         $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
         $config = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
-        $expected = @('schemaVersion','chatbotHome','databasePath','storageMode','port','routingFreeProviders','imageInputEnabled')
+        $required = @('schemaVersion','chatbotHome','databasePath','storageMode','port','routingFreeProviders','imageInputEnabled')
+        $allowed = $required + @('shutdownTimeoutSeconds')
         $actual = @($config.PSObject.Properties.Name)
-        if ($actual.Count -ne $expected.Count -or @($actual | Where-Object { $_ -notin $expected }).Count -ne 0 -or @($expected | Where-Object { $_ -notin $actual }).Count -ne 0) { throw 'invalid' }
+        if ($actual.Count -lt $required.Count -or $actual.Count -gt $allowed.Count -or
+            @($actual | Where-Object { $_ -notin $allowed }).Count -ne 0 -or
+            @($required | Where-Object { $_ -notin $actual }).Count -ne 0) { throw 'invalid' }
         if ($config.schemaVersion -isnot [int] -or $config.schemaVersion -ne 1) { throw 'invalid' }
         if (-not (Test-ChatbotAbsoluteWindowsPath $config.chatbotHome) -or $config.chatbotHome.TrimEnd('\') -ine $ExpectedHome.TrimEnd('\')) { throw 'invalid' }
         if (-not (Test-ChatbotAbsoluteWindowsPath $config.databasePath) -or $config.databasePath -ine $ExpectedDatabasePath) { throw 'invalid' }
         if ($config.storageMode -cne 'legacy-windows' -or $config.port -isnot [int] -or $config.port -ne 3000 -or $config.imageInputEnabled -isnot [bool]) { throw 'invalid' }
+        $shutdownTimeoutSeconds = Get-ChatbotOptionalPropertyValue $config 'shutdownTimeoutSeconds'
+        if ($null -eq $shutdownTimeoutSeconds) { $shutdownTimeoutSeconds = 30 }
+        if ($shutdownTimeoutSeconds -isnot [int] -or $shutdownTimeoutSeconds -lt 5 -or $shutdownTimeoutSeconds -gt 300) { throw 'invalid' }
+        if ($null -eq (Get-ChatbotOptionalPropertyValue $config 'shutdownTimeoutSeconds')) {
+            $config | Add-Member -NotePropertyName shutdownTimeoutSeconds -NotePropertyValue 30
+        }
         if ($config.routingFreeProviders -isnot [System.Array]) { throw 'invalid' }
         $seen = @{}
         foreach ($providerId in $config.routingFreeProviders) {
@@ -173,6 +182,9 @@ function New-ChatbotNodeEnvironment {
     if ($missingEnvironment.Count) { throw ('Required Windows runtime environment is unavailable or invalid: ' + ($missingEnvironment -join ', ') + '.') }
     if (-not (Test-ChatbotAbsoluteWindowsPath $NodeExecutable)) { throw 'Configured Node executable path is invalid.' }
     $systemRoot = [string]$WindowsEnvironment.SystemRoot
+    $shutdownTimeoutSeconds = Get-ChatbotOptionalPropertyValue $Configuration 'shutdownTimeoutSeconds'
+    if ($null -eq $shutdownTimeoutSeconds) { $shutdownTimeoutSeconds = 30 }
+    if ($shutdownTimeoutSeconds -isnot [int] -or $shutdownTimeoutSeconds -lt 5 -or $shutdownTimeoutSeconds -gt 300) { throw 'The configured shutdown timeout is invalid.' }
     $system32 = Join-Path $systemRoot 'System32'
     $pathEntries = @([string]$WindowsEnvironment.MachinePath, $system32, $systemRoot, (Split-Path -Parent $NodeExecutable)) | Where-Object { $_ }
     $profileRoot = [IO.Path]::GetPathRoot([string]$WindowsEnvironment.UserProfile)
@@ -186,6 +198,7 @@ function New-ChatbotNodeEnvironment {
         PATH=($pathEntries -join ';'); CHATBOT_HOME=[string]$Configuration.chatbotHome
         CHATBOT_DB_PATH=[string]$Configuration.databasePath; CHATBOT_STORAGE_MODE=[string]$Configuration.storageMode
         CHATBOT_PORT=[string]$Configuration.port
+        CHATBOT_SHUTDOWN_TIMEOUT_MS=[string]($shutdownTimeoutSeconds * 1000)
         CHATBOT_ROUTING_FREE_PROVIDERS=(@($Configuration.routingFreeProviders) -join ',')
         CHATBOT_IMAGE_INPUT_ENABLED=([string]$Configuration.imageInputEnabled).ToLowerInvariant()
     }

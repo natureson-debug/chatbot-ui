@@ -8,7 +8,7 @@ const { getSessionToken, getSessionUser, verifyPassword, hashPassword, createSes
     require("./auth");
 
 const {
-    HOST, PORT, LLAMA_URL, LLAMA_BIND_HOST, LLAMA_PORT, AI_CONFIG_FILE, MODELS_DIR
+    HOST, PORT, SHUTDOWN_TIMEOUT_MS, LLAMA_URL, LLAMA_BIND_HOST, LLAMA_PORT, AI_CONFIG_FILE, MODELS_DIR
 } = require("./core/config");
 const sessionCookie = require('./core/session-cookie').createSessionCookiePolicy(HOST);
 const connections = require("./core/connections");
@@ -2377,19 +2377,22 @@ if (req.method === "GET" && req.url === "/admin") {
 );
 
 server.listen(PORT, HOST, () => {
-    systemLogs.startRetention();
-    require('./core/openai-usage').reconcile(db);
-    require('./core/openai-usage').forProvider('deepseek').reconcile(db);
-    backgroundTelemetryCollector.start();
     require("./core/application-lifecycle").installApplicationLifecycle({
         server, requestTracker, db,
+        timeoutMs: SHUTDOWN_TIMEOUT_MS + 8000,
+        gracePeriodMs: SHUTDOWN_TIMEOUT_MS,
         beforeDatabaseClose: async () => {
-            backgroundTelemetryCollector.stop();
+            require('./core/text-fallback-approvals').store.clear();
+            await backgroundTelemetryCollector.stop();
             await benchmarkRunner.stop();
             await systemLogs.flush();
             systemLogs.stop();
         }
     });
+    systemLogs.startRetention();
+    require('./core/openai-usage').reconcile(db);
+    require('./core/openai-usage').forProvider('deepseek').reconcile(db);
+    backgroundTelemetryCollector.start();
     console.log("");
     console.log("Local AI Chatbot");
     console.log("----------------");

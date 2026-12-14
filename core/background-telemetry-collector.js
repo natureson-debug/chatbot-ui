@@ -1,16 +1,20 @@
 'use strict';
 
 function createBackgroundTelemetryCollector(storage, getAdminTelemetry, cache) {
-    let timer = null, isRunning = false, collectionIntervalMs = 5000;
+    let timer = null, isRunning = false, collectionIntervalMs = 5000, activeCollection = null;
 
-    async function collect() {
-        try {
-            const sample = await getAdminTelemetry();
-            if (cache) cache.setCachedSample(sample);
-            await storage.pollAndStore(async () => sample);
-        } catch (error) {
-            console.error('Background telemetry collection failed:', error.message);
-        }
+    function collect() {
+        if (activeCollection) return activeCollection;
+        activeCollection = (async () => {
+            try {
+                const sample = await getAdminTelemetry();
+                if (cache) cache.setCachedSample(sample);
+                await storage.pollAndStore(async () => sample);
+            } catch (error) {
+                console.error('Background telemetry collection failed:', error.message);
+            }
+        })().finally(() => { activeCollection = null; });
+        return activeCollection;
     }
 
     function start() {
@@ -30,13 +34,14 @@ function createBackgroundTelemetryCollector(storage, getAdminTelemetry, cache) {
         if (timer.unref) timer.unref();
     }
 
-    function stop() {
+    async function stop() {
         if (!isRunning) return;
         isRunning = false;
         if (timer) {
             clearInterval(timer);
             timer = null;
         }
+        if (activeCollection) await activeCollection;
         console.log('[Telemetry] Stopped background GPU collector');
     }
 

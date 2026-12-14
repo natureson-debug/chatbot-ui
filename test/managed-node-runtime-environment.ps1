@@ -21,6 +21,7 @@ $configuration = @{ chatbotHome='C:\AI'; databasePath='C:\AI\chatbot-ui\data\cha
 $built = New-ChatbotNodeEnvironment -Configuration $configuration -WindowsEnvironment $fixture -PersistentValues @{} -CredentialReferences @() -NodeExecutable 'C:\Program Files\nodejs\node.exe'
 Assert-True ($built.PATH -like '*C:\Tools*' -and $built.PATH -notmatch 'ParentOnly') 'Controlled child PATH is incorrect.'
 Assert-True ($built.ProgramW6432 -eq 'C:\Program Files') 'ProgramW6432 was not passed to the controlled child environment.'
+Assert-True ($built.CHATBOT_SHUTDOWN_TIMEOUT_MS -eq '30000') 'Missing optional timeout did not use the safe 30 second default.'
 
 $missing = $fixture.Clone(); $missing.LocalAppData = ''
 $message = ''

@@ -21,3 +21,11 @@ test('missing, empty, corrupt, unrelated and relative databases are rejected', (
  assert.throws(()=>validateDatabase('relative.db')); assert.throws(()=>validateDatabase(undefined));
  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
+
+test('managed launcher preserves the direct foreground console signal path', () => {
+ const launcher=fs.readFileSync(path.join(__dirname,'..','scripts','Start-ManagedChatbotNode.ps1'),'utf8');
+ assert.match(launcher,/& \$node \$entry/);
+ assert.match(launcher,/Starting foreground Node in this console/);
+ assert.match(launcher,/Stop only here with Ctrl\+C/);
+ assert.doesNotMatch(launcher,/\b(?:Start-Process|Stop-Process)\b/);
+});

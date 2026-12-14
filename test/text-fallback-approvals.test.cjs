@@ -58,3 +58,11 @@ test('pending approval storage is bounded', () => {
     assert.equal(second, null);
     assert.equal(f.store.size(), 1);
 });
+
+test('shutdown clear invalidates all pending approval challenges', () => {
+    let counter=0;const store=createApprovalStore({random:size=>Buffer.alloc(size,++counter)});
+    const first=store.create({userId:'u',sessionToken:'session',chatId:'chat',request:{messages:[]},preferred:{providerId:'p1',model:'m1'},alternative:{providerId:'p2',model:'m2'},localNonBillable:true});
+    const second=store.create({userId:'u',sessionToken:'session',chatId:'chat2',request:{messages:[]},preferred:{providerId:'p1',model:'m1'},alternative:{providerId:'p2',model:'m2'},localNonBillable:true});
+    assert(first);assert(second);assert.equal(store.size(),2);store.clear();assert.equal(store.size(),0);
+    assert.equal(store.reserve(first.id,{userId:'u',sessionToken:'session',chatId:'chat',request:{messages:[]}}),null);
+});

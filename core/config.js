@@ -11,6 +11,19 @@ const PORT = (() => {
     return port;
 })();
 
+const SHUTDOWN_TIMEOUT_MS = (() => {
+    const raw = process.env.CHATBOT_SHUTDOWN_TIMEOUT_MS;
+    if (raw === undefined || raw === '') return 30000;
+    if (!/^[1-9][0-9]*$/.test(raw)) {
+        throw new Error('CHATBOT_SHUTDOWN_TIMEOUT_MS must be an integer from 5000 to 300000');
+    }
+    const timeout = Number(raw);
+    if (!Number.isSafeInteger(timeout) || timeout < 5000 || timeout > 300000) {
+        throw new Error('CHATBOT_SHUTDOWN_TIMEOUT_MS must be an integer from 5000 to 300000');
+    }
+    return timeout;
+})();
+
 const LLAMA_BIND_HOST = "127.0.0.1";
 const LLAMA_PORT = 8080;
 const LLAMA_BASE_URL = `http://${LLAMA_BIND_HOST}:${LLAMA_PORT}`;
@@ -22,6 +35,7 @@ const LLAMA_DEVICE = "CUDA0";
 module.exports = {
     HOST,
     PORT,
+    SHUTDOWN_TIMEOUT_MS,
     LLAMA_URL,
     LLAMA_HEALTH_URL,
     LLAMA_BIND_HOST,

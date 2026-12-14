@@ -19,6 +19,15 @@ try {
 
     $valid = Read-ChatbotRuntimeConfiguration -Path $configPath -ExpectedHome $fixtureHome -ExpectedDatabasePath $database
     Assert-True ($valid.schemaVersion -eq 1 -and $valid.imageInputEnabled -eq $true) 'Valid config rejected.'
+    Assert-True ($valid.shutdownTimeoutSeconds -eq 30) 'Legacy config did not receive the 30 second shutdown default.'
+    $configured = [ordered]@{ schemaVersion=1; chatbotHome=$fixtureHome; databasePath=$database; storageMode='legacy-windows'; port=3000; routingFreeProviders=@('mac-mini-ollama'); imageInputEnabled=$true; shutdownTimeoutSeconds=45 }
+    $configured | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $configPath -Encoding UTF8
+    $configuredRuntime = Read-ChatbotRuntimeConfiguration -Path $configPath -ExpectedHome $fixtureHome -ExpectedDatabasePath $database
+    Assert-True ($configuredRuntime.shutdownTimeoutSeconds -eq 45) 'Configured shutdown timeout was not parsed.'
+    $windowsForTimeout = @{SystemRoot='C:\Windows';MachinePath='C:\Windows\System32';UserProfile='C:\Users\Fixture';AppData='C:\Users\Fixture\AppData\Roaming';LocalAppData='C:\Users\Fixture\AppData\Local'}
+    $timeoutEnvironment = New-ChatbotNodeEnvironment -Configuration $configuredRuntime -WindowsEnvironment $windowsForTimeout -PersistentValues @{} -CredentialReferences @() -NodeExecutable 'C:\Program Files\nodejs\node.exe'
+    Assert-True ($timeoutEnvironment.CHATBOT_SHUTDOWN_TIMEOUT_MS -eq '45000') 'Configured timeout did not reach the Node environment.'
+    $config | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $configPath -Encoding UTF8
     $refs = @(Get-ChatbotEnvironmentCredentialReferences -ChatbotHome $root -Configuration $valid)
     Assert-True (($refs -join ',') -eq 'CHATBOT_TEST_MCP_KEY,CHATBOT_TEST_PROVIDER_KEY,CHATBOT_TEST_SEARCH_KEY') 'Credential reference names were not collected exactly.'
 
@@ -53,6 +62,7 @@ try {
     $environment = New-ChatbotNodeEnvironment -Configuration $valid -WindowsEnvironment $windows -PersistentValues $credentials -CredentialReferences $refs -NodeExecutable 'C:\Program Files\nodejs\node.exe'
     Assert-True ($environment.CHATBOT_HOME -eq $fixtureHome -and $environment.CHATBOT_DB_PATH -eq $database -and $environment.CHATBOT_STORAGE_MODE -eq 'legacy-windows' -and $environment.CHATBOT_PORT -eq '3000') 'Approved runtime settings were not applied.'
     Assert-True ($environment.CHATBOT_ROUTING_FREE_PROVIDERS -eq 'mac-mini-ollama' -and $environment.CHATBOT_IMAGE_INPUT_ENABLED -eq 'true') 'Routing or image settings were not applied.'
+    Assert-True ($environment.CHATBOT_SHUTDOWN_TIMEOUT_MS -eq '30000') 'Default shutdown timeout was not passed to Node.'
     Assert-True (-not $environment.ContainsKey('CODEX_SANDBOX') -and -not $environment.ContainsKey('OPENAI_API_KEY') -and $environment.CHATBOT_TEST_PROVIDER_KEY -eq 'synthetic-provider-secret') 'Environment was not limited to approved values.'
     Assert-True ($environment.PATH -notmatch 'Codex|Temp\\') 'Untrusted caller paths entered child PATH.'
     Assert-True ($environment.CHATBOT_OPENAI_RESPONSES_ENABLED -eq '0') 'Approved provider gate was not retained.'
@@ -60,6 +70,10 @@ try {
 
     $bad = ConvertFrom-Json (ConvertTo-Json $config); $bad.schemaVersion=2; $badPath=Join-Path $root 'bad.json'; $bad | ConvertTo-Json | Set-Content -LiteralPath $badPath -Encoding UTF8
     Assert-Throws { Read-ChatbotRuntimeConfiguration -Path $badPath -ExpectedHome $fixtureHome -ExpectedDatabasePath $database } 'Version mismatch accepted.'
+    foreach ($invalidTimeout in @(4,301,'30')) {
+        $bad=ConvertFrom-Json (ConvertTo-Json $config); $bad | Add-Member -NotePropertyName shutdownTimeoutSeconds -NotePropertyValue $invalidTimeout -Force; $bad | ConvertTo-Json | Set-Content -LiteralPath $badPath -Encoding UTF8
+        Assert-Throws { Read-ChatbotRuntimeConfiguration -Path $badPath -ExpectedHome $fixtureHome -ExpectedDatabasePath $database } 'Invalid shutdown timeout accepted.'
+    }
     Assert-Throws { Read-ChatbotRuntimeConfiguration -Path (Join-Path $root 'missing.json') -ExpectedHome $fixtureHome -ExpectedDatabasePath $database } 'Missing config accepted.'
     $malformed=Join-Path $root 'malformed.json'; Set-Content -LiteralPath $malformed -Value '{' -Encoding UTF8
     Assert-Throws { Read-ChatbotRuntimeConfiguration -Path $malformed -ExpectedHome $fixtureHome -ExpectedDatabasePath $database } 'Malformed config accepted.'
