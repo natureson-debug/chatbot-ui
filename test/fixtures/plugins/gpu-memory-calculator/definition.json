@@ -1,0 +1,48 @@
+{
+  "definitionVersion": 1,
+  "outputs": {
+    "estimatedWeightsGiB": {
+      "op": "divide",
+      "left": { "op": "multiply", "left": { "op": "input", "field": "parameterCount" }, "right": { "op": "input", "field": "bitsPerParameter" } },
+      "right": { "op": "number", "value": 8589934592 }
+    },
+    "estimatedTotalGiB": {
+      "op": "add",
+      "left": {
+        "op": "add",
+        "left": {
+          "op": "multiply",
+          "left": {
+            "op": "divide",
+            "left": { "op": "multiply", "left": { "op": "input", "field": "parameterCount" }, "right": { "op": "input", "field": "bitsPerParameter" } },
+            "right": { "op": "number", "value": 8589934592 }
+          },
+          "right": { "op": "add", "left": { "op": "number", "value": 1 }, "right": { "op": "divide", "left": { "op": "input", "field": "overheadPercent" }, "right": { "op": "number", "value": 100 } } }
+        },
+        "right": { "op": "input", "field": "kvCacheGiB" }
+      },
+      "right": { "op": "input", "field": "workspaceGiB" }
+    },
+    "estimatedPerGpuGiB": {
+      "op": "divide",
+      "left": {
+        "op": "add",
+        "left": {
+          "op": "add",
+          "left": {
+            "op": "multiply",
+            "left": {
+              "op": "divide",
+              "left": { "op": "multiply", "left": { "op": "input", "field": "parameterCount" }, "right": { "op": "input", "field": "bitsPerParameter" } },
+              "right": { "op": "number", "value": 8589934592 }
+            },
+            "right": { "op": "add", "left": { "op": "number", "value": 1 }, "right": { "op": "divide", "left": { "op": "input", "field": "overheadPercent" }, "right": { "op": "number", "value": 100 } } }
+          },
+          "right": { "op": "input", "field": "kvCacheGiB" }
+        },
+        "right": { "op": "input", "field": "workspaceGiB" }
+      },
+      "right": { "op": "input", "field": "gpuCount" }
+    }
+  }
+}

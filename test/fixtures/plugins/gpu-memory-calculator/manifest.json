@@ -1,0 +1,35 @@
+{
+  "manifestVersion": 1,
+  "pluginId": "10000000-0000-4000-8000-000000000001",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "name": "GPU Memory Calculator",
+  "description": "Estimates model and runtime memory from supplied values.",
+  "entryPoint": "gpu-memory-estimate/v1",
+  "runtime": { "kind": "declarative" },
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["parameterCount", "bitsPerParameter", "overheadPercent", "kvCacheGiB", "workspaceGiB", "gpuCount", "usableVramGiBPerGpu"],
+    "properties": {
+      "parameterCount": { "type": "integer", "minimum": 1 },
+      "bitsPerParameter": { "type": "number", "minimum": 1, "maximum": 16 },
+      "overheadPercent": { "type": "number", "minimum": 0, "maximum": 100 },
+      "kvCacheGiB": { "type": "number", "minimum": 0, "maximum": 512 },
+      "workspaceGiB": { "type": "number", "minimum": 0, "maximum": 128 },
+      "gpuCount": { "type": "integer", "minimum": 1, "maximum": 8 },
+      "usableVramGiBPerGpu": { "type": "number", "minimum": 0.001 }
+    }
+  },
+  "outputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["estimatedWeightsGiB", "estimatedTotalGiB", "estimatedPerGpuGiB"],
+    "properties": {
+      "estimatedWeightsGiB": { "type": "number", "minimum": 0 },
+      "estimatedTotalGiB": { "type": "number", "minimum": 0 },
+      "estimatedPerGpuGiB": { "type": "number", "minimum": 0 }
+    }
+  },
+  "permissions": { "network": [], "filesystem": [], "database": [] }
+}

@@ -1,0 +1,31 @@
+{
+  "manifestVersion": 1,
+  "pluginId": "20000000-0000-4000-8000-000000000001",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "name": "Network Transfer Time Calculator",
+  "description": "Estimates transfer duration from data size, throughput, and overhead.",
+  "entryPoint": "network-transfer-estimate/v1",
+  "runtime": { "kind": "declarative" },
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["dataGiB", "bandwidthMbps", "overheadPercent"],
+    "properties": {
+      "dataGiB": { "type": "number", "minimum": 0, "maximum": 100000 },
+      "bandwidthMbps": { "type": "number", "minimum": 0.001, "maximum": 100000000 },
+      "overheadPercent": { "type": "number", "minimum": 0, "maximum": 100 }
+    }
+  },
+  "outputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["transferSeconds", "transferMinutes", "estimate"],
+    "properties": {
+      "transferSeconds": { "type": "number", "minimum": 0 },
+      "transferMinutes": { "type": "number", "minimum": 0 },
+      "estimate": { "type": "string", "maxLength": 64 }
+    }
+  },
+  "permissions": { "network": [], "filesystem": [], "database": [] }
+}

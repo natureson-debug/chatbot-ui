@@ -52,7 +52,7 @@ function getChats(userId) {
     }
 
     const rows = db.prepare(`
-        SELECT id, title, scroll_top, revision, model_selection, model_selection_revision
+        SELECT id, title, scroll_top, revision, model_selection, model_selection_revision, conversation_kind
         FROM chats
         WHERE user_id = ?
         ORDER BY rowid
@@ -60,8 +60,8 @@ function getChats(userId) {
     return require('./core/chat-model-selection').serializeChats(rows);
 }
 
-function createChat(id, title, userId, modelSelection) {
-    return require('./core/chat-model-selection').insertChat(db, id, title, userId, modelSelection);
+function createChat(id, title, userId, modelSelection, conversationKind = 'standard') {
+    return require('./core/chat-model-selection').insertChat(db, id, title, userId, modelSelection, conversationKind);
 }
 
 function createMessage(chatId, role, content, telemetry = null, userId, displayContent = null, expectedRevision) {

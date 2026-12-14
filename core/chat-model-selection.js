@@ -33,8 +33,9 @@ function resolveInitialSelection(userDefault, applicationDefault, catalog) {
     return null;
 }
 
-function insertChat(db, id, title, userId, modelSelection) {
+function insertChat(db, id, title, userId, modelSelection, conversationKind = 'standard') {
     if (typeof userId !== 'string' || !userId.trim()) throw new Error('A chat owner is required');
+    if (!['standard', 'plugin-studio'].includes(conversationKind)) throw new TypeError('Invalid conversation kind');
     if (modelSelection === undefined) {
         const saved = db.prepare('SELECT model_selection FROM user_settings WHERE user_id=?').get(userId)?.model_selection;
         modelSelection = saved ? JSON.parse(saved) : null;
@@ -42,9 +43,9 @@ function insertChat(db, id, title, userId, modelSelection) {
     const normalized = pair(modelSelection);
     if (normalized === undefined) throw new Error('Invalid chat model selection');
     const raw = normalized === null ? null : JSON.stringify(normalized);
-    db.prepare(`INSERT INTO chats (id,title,user_id,model_selection,model_selection_revision) VALUES(?,?,?,?,0)`)
-        .run(id, title, userId, raw);
-    return { modelSelection: normalized, modelSelectionRevision: 0 };
+    db.prepare(`INSERT INTO chats (id,title,user_id,model_selection,model_selection_revision,conversation_kind) VALUES(?,?,?,?,0,?)`)
+        .run(id, title, userId, raw, conversationKind);
+    return { modelSelection: normalized, modelSelectionRevision: 0, conversationKind };
 }
 
 function serializeChats(rows) {
@@ -54,7 +55,8 @@ function serializeChats(rows) {
             throw new TypeError('Invalid stored chat model selection');
         }
         return { id: row.id, title: row.title, scroll_top: row.scroll_top, revision: row.revision,
-            modelSelection, modelSelectionRevision: row.model_selection_revision };
+            modelSelection, modelSelectionRevision: row.model_selection_revision,
+            conversationKind: row.conversation_kind || 'standard' };
     });
 }
 

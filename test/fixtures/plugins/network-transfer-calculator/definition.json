@@ -1,0 +1,49 @@
+{
+  "definitionVersion": 1,
+  "outputs": {
+    "transferSeconds": {
+      "op": "multiply",
+      "left": {
+        "op": "divide",
+        "left": { "op": "multiply", "left": { "op": "multiply", "left": { "op": "input", "field": "dataGiB" }, "right": { "op": "number", "value": 1073741824 } }, "right": { "op": "number", "value": 8 } },
+        "right": { "op": "multiply", "left": { "op": "input", "field": "bandwidthMbps" }, "right": { "op": "number", "value": 1000000 } }
+      },
+      "right": { "op": "add", "left": { "op": "number", "value": 1 }, "right": { "op": "divide", "left": { "op": "input", "field": "overheadPercent" }, "right": { "op": "number", "value": 100 } } }
+    },
+    "transferMinutes": {
+      "op": "round",
+      "precision": 2,
+      "value": {
+        "op": "divide",
+        "left": {
+          "op": "multiply",
+          "left": {
+            "op": "divide",
+            "left": { "op": "multiply", "left": { "op": "multiply", "left": { "op": "input", "field": "dataGiB" }, "right": { "op": "number", "value": 1073741824 } }, "right": { "op": "number", "value": 8 } },
+            "right": { "op": "multiply", "left": { "op": "input", "field": "bandwidthMbps" }, "right": { "op": "number", "value": 1000000 } }
+          },
+          "right": { "op": "add", "left": { "op": "number", "value": 1 }, "right": { "op": "divide", "left": { "op": "input", "field": "overheadPercent" }, "right": { "op": "number", "value": 100 } } }
+        },
+        "right": { "op": "number", "value": 60 }
+      }
+    },
+    "estimate": {
+      "op": "if",
+      "condition": {
+        "op": "lt",
+        "left": {
+          "op": "multiply",
+          "left": {
+            "op": "divide",
+            "left": { "op": "multiply", "left": { "op": "multiply", "left": { "op": "input", "field": "dataGiB" }, "right": { "op": "number", "value": 1073741824 } }, "right": { "op": "number", "value": 8 } },
+            "right": { "op": "multiply", "left": { "op": "input", "field": "bandwidthMbps" }, "right": { "op": "number", "value": 1000000 } }
+          },
+          "right": { "op": "add", "left": { "op": "number", "value": 1 }, "right": { "op": "divide", "left": { "op": "input", "field": "overheadPercent" }, "right": { "op": "number", "value": 100 } } }
+        },
+        "right": { "op": "number", "value": 60 }
+      },
+      "then": { "op": "string", "value": "under one minute" },
+      "else": { "op": "string", "value": "one minute or more" }
+    }
+  }
+}

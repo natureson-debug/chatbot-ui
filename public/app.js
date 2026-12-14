@@ -4,7 +4,19 @@ const sendButton = document.getElementById("send");
 const stopButton = document.getElementById("stop");
 stopButton.disabled = true;
 const newChatButton = document.getElementById("newChat");
+const newPluginStudioButton = document.getElementById('newPluginStudio');
 const deleteChatButton = document.getElementById("deleteChat");
+const pluginStudioView = document.getElementById('pluginStudioView');
+const pluginStudioContent = document.getElementById('pluginStudioContent');
+const pluginStudioTitle = document.getElementById('pluginStudioTitle');
+const pluginStudioStatus = document.getElementById('pluginStudioStatus');
+const studioModelSlot = document.getElementById('studioModelSlot');
+const chatModelPicker = document.querySelector('.chat-model-picker');
+const chatModelPickerHome = document.getElementById('chatModelPickerHome');
+const chatFooter = document.querySelector('footer');
+let studioViewMode = null;
+let studioRenderSequence = 0;
+const selectedStudioPlugins = new Map();
 const settingsToggle = document.getElementById("settingsToggle");
 const settingsPanel = document.getElementById("settingsPanel");
 const routingPreferencesScript=document.createElement('script');routingPreferencesScript.src='/routing-preferences.js';document.head.appendChild(routingPreferencesScript);
@@ -506,6 +518,11 @@ function addCodeCopyButtons(messageElement) {
 }
 
 function restoreChat() {
+    const activeChat = chatStore.chats[chatStore.activeChatId];
+    if (activeChat?.conversationKind === 'plugin-studio') {
+        syncConversationView();
+        return;
+    }
     chat.innerHTML = "";
 
     messages.forEach((message) => {
@@ -571,10 +588,370 @@ function updateDeleteChatButtonState() {
     deleteChatButton.textContent = "Clear chat";
 }
 
+function studioNode(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = String(text);
+    return element;
+}
+
+function studioButton(label, className, handler) {
+    const button = studioNode('button', className, label);
+    button.type = 'button';
+    button.addEventListener('click', handler);
+    return button;
+}
+
+async function pluginApi(url, options = {}) {
+    const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', ...options,
+        headers: { ...(options.headers || {}), ...(options.body ? { 'Content-Type': 'application/json' } : {}) } });
+    let body = null;
+    try { body = await response.json(); } catch { /* Report a sanitized status below. */ }
+    if (!response.ok) throw Object.assign(new Error(body?.code || `HTTP_${response.status}`), { code: body?.code || 'PLUGIN_REQUEST_FAILED', status: response.status });
+    return body;
+}
+
+function studioApiStatus(message, isError = false) {
+    pluginStudioStatus.textContent = message;
+    pluginStudioStatus.classList.toggle('error', isError);
+}
+
+async function renameDefaultStudioConversation(chatId, requestedTitle) {
+    const chatData = chatStore.chats[chatId];
+    if (!chatData || chatData.conversationKind !== 'plugin-studio' || chatData.title !== 'New Plugin') return null;
+    const response = await fetch(`/api/chats/${encodeURIComponent(chatId)}`, {
+        method: 'PATCH', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: requestedTitle })
+    });
+    if (!response.ok) return false;
+    if (chatStore.chats[chatId] === chatData && chatData.title === 'New Plugin') {
+        chatData.title = requestedTitle;
+        updateActiveChatTitle();
+        renderChatList();
+    }
+    return true;
+}
+
+function studioNavigation(activeView, parent) {
+    const nav = studioNode('nav', 'plugin-studio-navigation');
+    nav.setAttribute('aria-label', 'Plugin Studio views');
+    for (const [view, label, handler] of [
+        ['library', 'My Plugins', openPluginLibrary],
+        ['workspace', 'Workspace', openStudioWorkspace]
+    ]) {
+        const button = studioButton(label, 'plugin-studio-tab', handler);
+        button.setAttribute('aria-current', activeView === view ? 'page' : 'false');
+        if (activeView === view) button.classList.add('active');
+        nav.appendChild(button);
+    }
+    parent.appendChild(nav);
+    return nav;
+}
+
+function createNewPluginConversation() { void createConversation('plugin-studio'); }
+
+function renderPluginCreateForm(chatId, parent, retryPluginId = null, defaults = {}) {
+    const form = studioNode('form', 'plugin-studio-form');
+    const title = studioNode('h2', '', retryPluginId ? 'Create initial draft' : 'Create private plugin');
+    const nameLabel = studioNode('label', '', 'Plugin name');
+    const name = studioNode('input'); name.required = true; name.maxLength = 80; name.autocomplete = 'off';
+    name.value = defaults.name || '';
+    const descriptionLabel = studioNode('label', '', 'Description');
+    const description = studioNode('textarea'); description.rows = 2; description.maxLength = 500;
+    description.value = defaults.description || '';
+    const submit = studioNode('button', '', retryPluginId ? 'Create initial Draft' : 'Create plugin and Draft'); submit.type = 'submit';
+    const localStatus = studioNode('p', 'plugin-editor-status'); localStatus.setAttribute('role', 'status');
+    nameLabel.appendChild(name); descriptionLabel.appendChild(description);
+    form.append(title, nameLabel, descriptionLabel, submit, localStatus);
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const cleanName = name.value.trim(), cleanDescription = description.value.trim();
+        if (!cleanName) { localStatus.textContent = 'Enter a plugin name.'; return; }
+        submit.disabled = true; localStatus.textContent = 'Saving private Draft…';
+        let pluginId = retryPluginId;
+        try {
+            if (!pluginId) {
+                const created = await pluginApi('/api/plugin-studio/plugins', { method: 'POST', body: JSON.stringify({
+                    name: cleanName, description: cleanDescription, developmentChatId: chatId
+                }) });
+                pluginId = created.pluginId;
+            }
+            const manifest = { manifestVersion: 1, pluginId, version: '1.0.0', apiVersion: '1',
+                name: cleanName, description: cleanDescription, entryPoint: 'plugin/v1', runtime: { kind: 'declarative' },
+                inputSchema: { type: 'object', additionalProperties: false, properties: {}, required: [] },
+                outputSchema: { type: 'object', additionalProperties: false, properties: {}, required: [] },
+                permissions: { network: [], filesystem: [], database: [] } };
+            await pluginApi(`/api/plugin-studio/plugins/${encodeURIComponent(pluginId)}/versions`, { method: 'POST',
+                body: JSON.stringify({ manifest, definition: { definitionVersion: 1, outputs: {} } }) });
+            selectedStudioPlugins.set(chatId, pluginId);
+            const renamed = await renameDefaultStudioConversation(chatId, cleanName);
+            studioApiStatus(renamed === false
+                ? 'Draft created. The conversation title could not be updated; rename it manually if desired.'
+                : 'Draft created. Edit its manifest and declarative definition below.', renamed === false);
+            await renderPluginStudioConversation(chatId);
+        } catch (error) {
+            if (pluginId && !retryPluginId) {
+                studioApiStatus(`Plugin identity was saved; its initial Draft was not (${error.code || 'request failed'}). Retry below.`, true);
+                parent.replaceChildren();
+                renderPluginCreateForm(chatId, parent, pluginId, { name: cleanName, description: cleanDescription });
+            } else {
+                localStatus.textContent = error.code === 'PLUGIN_STUDIO_CONVERSATION_REQUIRED'
+                    ? 'This Plugin Studio conversation could not be verified.' : `Could not save the Draft (${error.code || 'request failed'}).`;
+                submit.disabled = false;
+            }
+        }
+    });
+    parent.appendChild(form);
+}
+
+function renderPluginVersionEditor(chatId, plugin, detail, versionInfo, version, parent, sequence) {
+    const state = versionInfo.lifecycleState;
+    const immutable = state !== 'Draft';
+    const metadata = studioNode('div', 'plugin-version-metadata');
+    metadata.append(studioNode('p', '', `Version ${versionInfo.version} · ${versionInfo.runtimeKind} · ${state}`));
+    metadata.append(studioNode('p', 'plugin-hash-line', `Manifest SHA-256 ${versionInfo.manifestHash}`));
+    metadata.append(studioNode('p', 'plugin-hash-line', `Definition SHA-256 ${versionInfo.definitionHash}`));
+    if (immutable) metadata.append(studioNode('p', 'plugin-readonly-note', 'This version is read-only because it has left Draft.'));
+    const manifestLabel = studioNode('label', 'plugin-json-label', 'Manifest JSON');
+    const localStatus = studioNode('p', 'plugin-editor-status'); localStatus.setAttribute('role', 'status');
+    const manifestEditor = studioNode('textarea', 'plugin-json-editor'); manifestEditor.spellcheck = false; manifestEditor.rows = 14;
+    manifestEditor.value = JSON.stringify(versionInfo.manifest, null, 2); manifestEditor.readOnly = immutable;
+    const definitionLabel = studioNode('label', 'plugin-json-label', 'Declarative definition JSON');
+    const definitionEditor = studioNode('textarea', 'plugin-json-editor'); definitionEditor.spellcheck = false; definitionEditor.rows = 18;
+    definitionEditor.value = JSON.stringify(versionInfo.definition, null, 2); definitionEditor.readOnly = immutable;
+    manifestLabel.appendChild(manifestEditor); definitionLabel.appendChild(definitionEditor);
+    parent.append(metadata, manifestLabel, definitionLabel, localStatus);
+    if (!immutable) {
+        const actions = studioNode('div', 'plugin-editor-actions');
+        const save = studioButton('Save Draft', '', async () => {
+            let manifest, definition;
+            try { manifest = JSON.parse(manifestEditor.value); } catch { localStatus.textContent = 'Manifest JSON is invalid.'; manifestEditor.focus(); return; }
+            try { definition = JSON.parse(definitionEditor.value); } catch { localStatus.textContent = 'Definition JSON is invalid.'; definitionEditor.focus(); return; }
+            save.disabled = true; localStatus.textContent = 'Validating and saving Draft…';
+            try {
+                await pluginApi(`/api/plugin-studio/plugins/${encodeURIComponent(plugin.pluginId)}/versions/${encodeURIComponent(version)}`,
+                    { method: 'PATCH', body: JSON.stringify({ manifest, definition }) });
+                if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId) return;
+                localStatus.textContent = 'Draft saved and structurally validated.';
+                await renderPluginStudioConversation(chatId, plugin.pluginId, version);
+            } catch (error) {
+                localStatus.textContent = error.code === 'PLUGIN_INVALID_MANIFEST' ? 'Manifest or definition does not match the supported schema.' :
+                    `Draft was not saved (${error.code || 'request failed'}).`;
+                save.disabled = false;
+            }
+        });
+        actions.appendChild(save); parent.appendChild(actions);
+    }
+}
+
+async function renderPluginStudioConversation(chatId, requestedPluginId, requestedVersion) {
+    const sequence = ++studioRenderSequence;
+    pluginStudioContent.replaceChildren(); studioApiStatus('Loading private plugins…');
+    try {
+        const rows = await pluginApi('/api/plugin-studio/plugins');
+        if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId || studioViewMode !== 'conversation') return;
+        const grouped = new Map();
+        for (const row of rows) {
+            if (row.developmentChatId !== chatId) continue;
+            if (!grouped.has(row.pluginId)) grouped.set(row.pluginId, { pluginId: row.pluginId, name: row.name,
+                description: row.description, visibility: row.visibility, developmentChatId: row.developmentChatId,
+                activeVersion: row.activeVersion, versions: [] });
+            if (row.version) grouped.get(row.pluginId).versions.push(row);
+        }
+        const plugins = [...grouped.values()];
+        for (const plugin of plugins) plugin.versions.sort((a, b) => String(b.versionCreatedAt || '').localeCompare(String(a.versionCreatedAt || '')));
+        studioApiStatus('Plugin definitions are private to this account. Studio message inference is not enabled.');
+        const toolbar = studioNode('div', 'plugin-studio-toolbar');
+        studioNavigation('workspace', toolbar);
+        toolbar.appendChild(studioButton('Create New Plugin', 'primary', createNewPluginConversation));
+        if (plugins.length) toolbar.appendChild(studioButton('Add plugin to workspace', '', () => {
+            const area = pluginStudioContent.querySelector('.plugin-create-slot');
+            area.replaceChildren(); renderPluginCreateForm(chatId, area);
+        }));
+        pluginStudioContent.appendChild(toolbar);
+        const slot = studioNode('div', 'plugin-create-slot'); pluginStudioContent.appendChild(slot);
+        const grid = studioNode('div', 'plugin-workspace-grid');
+        const list = studioNode('div', 'plugin-workspace-list');
+        const detailHost = studioNode('div', 'plugin-workspace-detail');
+        grid.append(list, detailHost); pluginStudioContent.appendChild(grid);
+        if (!plugins.length) {
+            studioApiStatus('No plugins are associated with this Studio conversation yet. Create a private Draft to begin.');
+            renderPluginCreateForm(chatId, slot);
+            return;
+        }
+        const chosenId = requestedPluginId || selectedStudioPlugins.get(chatId) || plugins[0].pluginId;
+        for (const item of plugins) {
+            const choice = studioButton('', 'plugin-workspace-choice', () => {
+                selectedStudioPlugins.set(chatId, item.pluginId);
+                void renderPluginStudioConversation(chatId, item.pluginId);
+            });
+            choice.append(studioNode('strong', '', item.name), studioNode('span', '', item.description || 'No description'),
+                studioNode('small', '', `${item.versions.length} version${item.versions.length === 1 ? '' : 's'} · ${item.versions[0]?.lifecycleState || 'No version'}`));
+            if (item.pluginId === chosenId) choice.classList.add('selected');
+            list.appendChild(choice);
+        }
+        selectedStudioPlugins.set(chatId, chosenId);
+        const plugin = await pluginApi(`/api/plugin-studio/plugins/${encodeURIComponent(chosenId)}`);
+        if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId || studioViewMode !== 'conversation') return;
+        detailHost.appendChild(studioNode('h2', '', plugin.name));
+        detailHost.appendChild(studioNode('p', 'plugin-description', plugin.description || 'No description'));
+        if (!plugin.versions.length) {
+            renderPluginCreateForm(chatId, detailHost, plugin.pluginId, plugin);
+            return;
+        }
+        const versionToolbar = studioNode('div', 'plugin-version-toolbar');
+        versionToolbar.appendChild(studioNode('h3', '', 'Version history'));
+        versionToolbar.appendChild(studioButton('New Draft Version', '', async event => {
+            const button = event.currentTarget; button.disabled = true;
+            try {
+                const latest = plugin.versions[0];
+                const previous = await pluginApi(`/api/plugin-studio/plugins/${encodeURIComponent(plugin.pluginId)}/versions/${encodeURIComponent(latest.version)}`);
+                const match = /^(\d+)\.(\d+)\.(\d+)(?:-.+)?$/.exec(latest.version);
+                if (!match) throw new Error('VERSION_FORMAT_UNSUPPORTED');
+                const next = `${match[1]}.${match[2]}.${Number(match[3]) + 1}`;
+                const manifest = { ...previous.manifest, version: next };
+                await pluginApi(`/api/plugin-studio/plugins/${encodeURIComponent(plugin.pluginId)}/versions`,
+                    { method: 'POST', body: JSON.stringify({ manifest, definition: previous.definition }) });
+                selectedStudioPlugins.set(chatId, plugin.pluginId);
+                await renderPluginStudioConversation(chatId, plugin.pluginId, next);
+            } catch (error) {
+                if (sequence === studioRenderSequence) { studioApiStatus(`Could not create Draft (${error.code || error.message || 'request failed'}).`, true); button.disabled = false; }
+            }
+        }));
+        const history = studioNode('div', 'plugin-version-history');
+        for (const item of plugin.versions) {
+            const button = studioButton(`${item.version} · ${item.lifecycleState} · ${item.runtimeKind}`, 'plugin-version-choice', () =>
+                void renderPluginStudioConversation(chatId, plugin.pluginId, item.version));
+            if (item.version === (requestedVersion || plugin.versions[0].version)) button.classList.add('selected');
+            history.appendChild(button);
+        }
+        versionToolbar.appendChild(history); detailHost.appendChild(versionToolbar);
+        const version = requestedVersion || plugin.versions[0].version;
+        const versionInfo = await pluginApi(`/api/plugin-studio/plugins/${encodeURIComponent(plugin.pluginId)}/versions/${encodeURIComponent(version)}`);
+        if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId || studioViewMode !== 'conversation') return;
+        renderPluginVersionEditor(chatId, plugin, detailHost, versionInfo, version, detailHost, sequence);
+    } catch (error) {
+        if (sequence !== studioRenderSequence) return;
+        pluginStudioContent.replaceChildren(studioNode('p', 'plugin-error', `Plugin workspace is unavailable (${error.code || 'request failed'}).`));
+        studioApiStatus('The private plugin registry could not be loaded.', true);
+    }
+}
+
+function groupPluginRows(rows) {
+    const grouped = new Map();
+    for (const row of rows) {
+        if (!grouped.has(row.pluginId)) grouped.set(row.pluginId, { pluginId: row.pluginId, name: row.name,
+            description: row.description, visibility: row.visibility, developmentChatId: row.developmentChatId,
+            activeVersion: row.activeVersion, versions: [] });
+        if (row.version) grouped.get(row.pluginId).versions.push(row);
+    }
+    for (const plugin of grouped.values()) plugin.versions.sort((a, b) => String(b.versionCreatedAt || '').localeCompare(String(a.versionCreatedAt || '')));
+    return [...grouped.values()];
+}
+
+async function renderPluginLibrary() {
+    const sequence = ++studioRenderSequence;
+    pluginStudioTitle.textContent = 'Plugin Studio';
+    pluginStudioContent.replaceChildren(); studioApiStatus('Loading your private plugin library…');
+    try {
+        const plugins = groupPluginRows(await pluginApi('/api/plugin-studio/plugins'));
+        if (sequence !== studioRenderSequence || studioViewMode !== 'library') return;
+        studioApiStatus('Private plugins are visible only to their owner. Test, publish, and activation are not available yet.');
+        const toolbar = studioNode('div', 'plugin-studio-toolbar');
+        studioNavigation('library', toolbar);
+        toolbar.appendChild(studioButton('Create New Plugin', 'primary', createNewPluginConversation));
+        pluginStudioContent.appendChild(toolbar);
+        if (!plugins.length) { pluginStudioContent.appendChild(studioNode('p', '', 'No private plugins yet. Create a plugin to start a Draft workspace.')); return; }
+        const cards = studioNode('div', 'plugin-library-grid');
+        for (const plugin of plugins) {
+            const card = studioNode('article', 'plugin-library-card');
+            card.append(studioNode('h2', '', plugin.name), studioNode('p', '', plugin.description || 'No description'));
+            const current = plugin.versions.find(version => version.version === plugin.activeVersion) || plugin.versions[0];
+            card.append(studioNode('p', '', `Version: ${current?.version || 'No version'}`),
+                studioNode('p', '', `Runtime: ${current?.runtimeKind || 'Not set'}`),
+                studioNode('p', '', `Status: ${current?.lifecycleState || 'Draft identity'}`));
+            const conversation = Object.entries(chatStore.chats).find(([id]) => id === plugin.developmentChatId);
+            const navigate = studioButton(conversation ? `Open Workspace: ${conversation[1].title}` : 'Studio conversation unavailable', '', () => {
+                if (!conversation) return;
+                studioViewMode = 'conversation'; chatStore.activeChatId = conversation[0];
+                messages = chatStore.chats[conversation[0]].messages;
+                globalThis.chatModelSelector?.selectConversation(chatStore.chats[conversation[0]].modelSelection,
+                    () => chatStore.activeChatId === conversation[0]);
+                renderChatList(); syncConversationView();
+            });
+            navigate.disabled = !conversation; card.appendChild(navigate);
+            const canDelete = !plugin.activeVersion && !plugin.versions.some(version => version.lifecycleState === 'Testing');
+            const remove = studioButton('Delete plugin', 'danger', async () => {
+                if (!confirm(`Delete the inactive plugin “${plugin.name}”?`)) return;
+                remove.disabled = true;
+                try { await pluginApi(`/api/plugin-studio/plugins/${encodeURIComponent(plugin.pluginId)}`, { method: 'DELETE' }); await renderPluginLibrary(); }
+                catch (error) { studioApiStatus(`Plugin could not be deleted (${error.code || 'request failed'}).`, true); remove.disabled = false; }
+            });
+            remove.disabled = !canDelete;
+            if (!canDelete) remove.title = 'Active or currently testing plugins cannot be deleted.';
+            card.appendChild(remove); cards.appendChild(card);
+        }
+        pluginStudioContent.appendChild(cards);
+    } catch (error) {
+        if (sequence !== studioRenderSequence) return;
+        pluginStudioContent.replaceChildren(studioNode('p', 'plugin-error', `Plugin library is unavailable (${error.code || 'request failed'}).`));
+        studioApiStatus('The private plugin registry could not be loaded.', true);
+    }
+}
+
+function syncConversationView() {
+    const active = chatStore.chats[chatStore.activeChatId];
+    if (active?.conversationKind === 'plugin-studio' && studioViewMode !== 'library') studioViewMode = 'conversation';
+    if (studioViewMode === 'library' || studioViewMode === 'workspace' || active?.conversationKind === 'plugin-studio') {
+        chat.hidden = true; pluginStudioView.hidden = false; chatFooter.hidden = true;
+        if (studioViewMode === 'library') {
+            pluginStudioTitle.textContent = 'Plugin Studio';
+            if (chatModelPickerHome && chatModelPicker && chatModelPicker.parentElement !== chatModelPickerHome) chatModelPickerHome.appendChild(chatModelPicker);
+            void renderPluginLibrary();
+        } else if (studioViewMode === 'workspace' && active?.conversationKind !== 'plugin-studio') {
+            pluginStudioTitle.textContent = 'Workspace';
+            if (chatModelPickerHome && chatModelPicker && chatModelPicker.parentElement !== chatModelPickerHome) chatModelPickerHome.appendChild(chatModelPicker);
+            renderStudioWorkspaceLanding();
+        } else {
+            pluginStudioTitle.textContent = 'Workspace';
+            if (studioModelSlot && chatModelPicker && chatModelPicker.parentElement !== studioModelSlot) studioModelSlot.appendChild(chatModelPicker);
+            void renderPluginStudioConversation(chatStore.activeChatId);
+        }
+    } else {
+        studioViewMode = null; studioRenderSequence++;
+        chat.hidden = false; pluginStudioView.hidden = true; chatFooter.hidden = false;
+        if (chatModelPickerHome && chatModelPicker && chatModelPicker.parentElement !== chatModelPickerHome) chatModelPickerHome.appendChild(chatModelPicker);
+    }
+}
+
+function renderStudioWorkspaceLanding() {
+    const toolbar = studioNode('div', 'plugin-studio-toolbar');
+    studioNavigation('workspace', toolbar);
+    toolbar.appendChild(studioButton('Create New Plugin', 'primary', createNewPluginConversation));
+    pluginStudioContent.replaceChildren(toolbar, studioNode('p', '', 'Open a Plugin Chat from the sidebar or My Plugins, or create a new plugin workspace.'));
+    studioApiStatus('Workspace definitions are private. Inference and plugin execution are not enabled.');
+}
+
+function openPluginLibrary() { studioViewMode = 'library'; syncConversationView(); }
+
+function openStudioWorkspace() {
+    const active = chatStore.chats[chatStore.activeChatId];
+    const studioChats = Object.entries(chatStore.chats).filter(([, item]) => item.conversationKind === 'plugin-studio');
+    const target = active?.conversationKind === 'plugin-studio'
+        ? [chatStore.activeChatId, active] : studioChats.at(-1);
+    if (!target) { studioViewMode = 'workspace'; syncConversationView(); return; }
+    studioViewMode = 'conversation';
+    chatStore.activeChatId = target[0];
+    messages = target[1].messages;
+    globalThis.chatModelSelector?.selectConversation(target[1].modelSelection, () => chatStore.activeChatId === target[0]);
+    renderChatList();
+    syncConversationView();
+}
+
 function updateActiveChatTitle() {
     const activeChat = chatStore.chats[chatStore.activeChatId];
 
-    activeChatTitle.textContent = activeChat?.title || "";
+    activeChatTitle.textContent = activeChat?.conversationKind === 'plugin-studio' ? `Plugin Studio - ${activeChat.title}` : activeChat?.title || "";
     activeChatTitle.title = activeChat?.title || "";
 }
 
@@ -641,55 +1018,58 @@ async function renameChat(chatId) {
 }
 
 function renderChatList() {
-        chatList.innerHTML = "";
-
-        updateDeleteChatButtonState();
-        updateActiveChatTitle();
-
-        Object.entries(chatStore.chats)
-            .forEach(([chatId, chatData]) => {
-                const button =
-                    document.createElement("button");
-
-                button.textContent =
-                    chatData.title;
-
-                button.title = chatData.title;
-
-                button.dataset.chatId =
-                    chatId;
-
-                if (chatId === chatStore.activeChatId) {
-                    button.classList.add("active");
-                }
-
-                button.addEventListener("click", () => {
-                    
-                    const currentChat =
-                        chatStore.chats[
-                        chatStore.activeChatId
-                    ];
-
-                    currentChat.scrollTop =
-                    chat.scrollTop;
-
-                    
-                    chatStore.activeChatId = chatId;
-
-                        messages =
-                            chatStore.chats[chatId].messages;
-
-                        globalThis.chatModelSelector?.selectConversation(chatStore.chats[chatId].modelSelection,
-                            () => chatStore.activeChatId === chatId && !!chatStore.chats[chatId]);
-
-                        renderChatList();
-
-                        restoreChat();
-
-                    });
-
-                chatList.appendChild(button);
+    chatList.replaceChildren();
+    updateDeleteChatButtonState();
+    updateActiveChatTitle();
+    const entries = Object.entries(chatStore.chats);
+    for (const group of [
+        { kind: 'standard', label: 'Chats' },
+        { kind: 'plugin-studio', label: 'Plugin Chats' }
+    ]) {
+        const section = document.createElement('section');
+        section.className = 'conversation-group';
+        const heading = document.createElement('h2');
+        heading.className = 'conversation-group-heading';
+        heading.textContent = group.label;
+        section.appendChild(heading);
+        const items = document.createElement('div');
+        items.className = 'conversation-group-items';
+        for (const [chatId, chatData] of entries.filter(([, item]) =>
+            (item.conversationKind === 'plugin-studio' ? 'plugin-studio' : 'standard') === group.kind)) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'conversation-item';
+            if (chatId === chatStore.activeChatId) button.classList.add('active');
+            if (group.kind === 'plugin-studio') {
+                const icon = document.createElement('span');
+                icon.className = 'conversation-code-icon';
+                icon.textContent = '</>';
+                icon.setAttribute('aria-hidden', 'true');
+                button.appendChild(icon);
+            }
+            const title = document.createElement('span');
+            title.className = 'conversation-item-title';
+            title.textContent = chatData.title;
+            button.appendChild(title);
+            button.title = chatData.title;
+            button.dataset.chatId = chatId;
+            button.addEventListener('click', () => {
+                const currentChat = chatStore.chats[chatStore.activeChatId];
+                if (currentChat) currentChat.scrollTop = chat.scrollTop;
+                chatStore.activeChatId = chatId;
+                studioViewMode = chatData.conversationKind === 'plugin-studio' ? 'conversation' : null;
+                messages = chatData.messages;
+                globalThis.chatModelSelector?.selectConversation(chatData.modelSelection,
+                    () => chatStore.activeChatId === chatId && !!chatStore.chats[chatId]);
+                renderChatList();
+                syncConversationView();
+                restoreChat();
             });
+            items.appendChild(button);
+        }
+        section.appendChild(items);
+        chatList.appendChild(section);
+    }
 }
 
 renameChatAction.addEventListener("click", () => {
@@ -750,6 +1130,7 @@ deleteChatAction.addEventListener("click", async () => {
             : [];
 
         renderChatList();
+        syncConversationView();
 
         if (chatStore.activeChatId) {
             const selectedChatId = chatStore.activeChatId;
@@ -836,6 +1217,10 @@ async function sendMessage() {
 
     const responseChatId = chatStore.activeChatId;
     const originChat = chatStore.chats[responseChatId];
+    if (originChat?.conversationKind === 'plugin-studio') {
+        studioApiStatus('Studio conversations are for plugin drafts. Chat inference is not enabled here.', true);
+        return;
+    }
     if (!originChat || originChat.lifecyclePending) return;
     await chatModelSelectionSaveQueue;
     if (chatStore.activeChatId !== responseChatId || chatStore.chats[responseChatId] !== originChat) return;
@@ -950,6 +1335,7 @@ try {
 
     if (!generationIsValid(generation)) return;
     renderChatList();
+    syncConversationView();
 
     await loadAiRuntime();
     if (!generationIsValid(generation)) return;
@@ -1296,66 +1682,60 @@ settingsToggle.addEventListener("click", () => {
     settingsToggle.textContent = isHidden ? "Close settings" : "Settings";
 });
 
-newChatButton.addEventListener(
-    "click",
-    async () => {
+async function createConversation(conversationKind = 'standard') {
     const epoch = sessionEpoch;
-        if (!loginScreen.hidden) {
-    return;
-}
-        let newChatId;
-        let newChatTitle;
-        let serverRevision;
-        let modelSelection;
-        let modelSelectionRevision;
-
-try {
-    const response = await fetch("/api/chats", {
-        method: "POST"
-    });
+    if (!loginScreen.hidden) return;
+    try {
+        const response = await fetch('/api/chats', {
+            method: 'POST', credentials: 'same-origin',
+            headers: conversationKind === 'plugin-studio' ? { 'Content-Type': 'application/json' } : undefined,
+            body: conversationKind === 'plugin-studio' ? JSON.stringify({ conversationKind }) : undefined
+        });
         if (epoch !== sessionEpoch) return;
-
-    if (!response.ok) {
-        throw new Error(`Chat creation failed: HTTP ${response.status}`);
-    }
-
-    const createdChat = await response.json();
+        if (!response.ok) throw new Error(`HTTP_${response.status}`);
+        const created = await response.json();
         if (epoch !== sessionEpoch) return;
-    newChatId = createdChat.id;
-    newChatTitle = createdChat.title;
-    serverRevision = requireServerRevision(createdChat.revision);
-    modelSelection = createdChat.modelSelection ?? null;
-    modelSelectionRevision = requireServerRevision(createdChat.modelSelectionRevision);
-} catch (error) {
-        if (epoch !== sessionEpoch) return;
-    console.error("Could not create chat:", error);
-    await notifyChatOperation("error", "Chat creation failed", "Could not create a new chat. Please try again.");
-    return;
-}
-
-        chatStore.chats[newChatId] = {
-            title: newChatTitle,
-            serverRevision,
-            modelSelection,
-            modelSelectionRevision,
+        const id = created.id;
+        let conversationTitle = created.title;
+        let studioTitleUpdateFailed = false;
+        if (conversationKind === 'plugin-studio' && conversationTitle !== 'New Plugin') {
+            try {
+                const titleResponse = await fetch(`/api/chats/${encodeURIComponent(id)}`, {
+                    method: 'PATCH', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ title: 'New Plugin' })
+                });
+                if (epoch !== sessionEpoch) return;
+                if (titleResponse.ok) conversationTitle = 'New Plugin'; else studioTitleUpdateFailed = true;
+            } catch { studioTitleUpdateFailed = true; }
+        }
+        chatStore.chats[id] = {
+            title: conversationTitle,
+            serverRevision: requireServerRevision(created.revision),
+            modelSelection: created.modelSelection ?? null,
+            modelSelectionRevision: requireServerRevision(created.modelSelectionRevision),
+            conversationKind: created.conversationKind === 'plugin-studio' ? 'plugin-studio' : 'standard',
             messages: []
         };
-
-        chatStore.activeChatId =
-            newChatId;
-
-        globalThis.chatModelSelector?.selectConversation(modelSelection, () => chatStore.activeChatId === newChatId);
-
-        messages =
-            chatStore.chats[newChatId].messages;
-
+        chatStore.activeChatId = id;
+        studioViewMode = chatStore.chats[id].conversationKind === 'plugin-studio' ? 'conversation' : null;
+        globalThis.chatModelSelector?.selectConversation(chatStore.chats[id].modelSelection, () => chatStore.activeChatId === id);
+        messages = chatStore.chats[id].messages;
         renderChatList();
-
-        chat.innerHTML = "";
-        promptBox.focus();
-        await notifyChatOperation("success", "Chat created", "New chat created.");
+        syncConversationView();
+        restoreChat();
+        if (conversationKind === 'standard') promptBox.focus();
+        await notifyChatOperation(studioTitleUpdateFailed ? 'warning' : 'success', 'Conversation created', studioTitleUpdateFailed
+            ? 'Plugin Chat was created, but its default title could not be saved.'
+            : conversationKind === 'plugin-studio' ? 'Plugin workspace conversation created.' : 'New chat created.');
+    } catch (error) {
+        if (epoch !== sessionEpoch) return;
+        console.error('Could not create conversation:', error);
+        await notifyChatOperation('error', 'Conversation creation failed', 'Could not create the conversation. Please try again.');
     }
-);
+}
+
+newChatButton.addEventListener('click', () => void createConversation('standard'));
+newPluginStudioButton?.addEventListener('click', openPluginLibrary);
 
 async function clearConversation(chatId) {
     const epoch = sessionEpoch;
@@ -1501,7 +1881,8 @@ async function prepareServerChatStore() {
             serverRevision: snapshot.serverRevision,
             scrollTop: serverChat.scroll_top ?? 0,
             modelSelection: serverChat.modelSelection ?? null,
-            modelSelectionRevision: requireServerRevision(serverChat.modelSelectionRevision)
+            modelSelectionRevision: requireServerRevision(serverChat.modelSelectionRevision),
+            conversationKind: serverChat.conversationKind === 'plugin-studio' ? 'plugin-studio' : 'standard'
         };
     }
 
@@ -1560,6 +1941,7 @@ async function checkLogin() {
         : [];
 
     renderChatList();
+    syncConversationView();
 
     if (chatStore.activeChatId) {
         restoreChat();
@@ -1640,6 +2022,8 @@ loginForm.addEventListener("submit", async (event) => {
         chatList.innerHTML = "";
         updateActiveChatTitle();
         updateDeleteChatButtonState();
+        studioViewMode = null;
+        syncConversationView();
 
         passwordInput.value = "";
         await checkLogin();

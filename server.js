@@ -208,6 +208,15 @@ const server = http.createServer(
     }
     if (systemLogRoute(req, res)) return;
 
+    if (req.url.split('?')[0].startsWith('/api/plugin-studio/plugins')) {
+        const pluginRoute = require('./core/plugin-registry-routes').createRoute({
+            db,
+            authenticate: request => getAuthenticatedUser(request),
+            revalidate: (request, original) => getAuthenticatedUser(request)?.id === original.id
+        });
+        if (await pluginRoute(req, res)) return;
+    }
+
     // Health check
     if (req.method === "GET" && req.url === "/health") {
         res.writeHead(200, {
@@ -489,6 +498,28 @@ if (req.method === "POST" && req.url === "/api/chats") {
         return;
     }
 
+    let conversationKind = 'standard';
+    try {
+        let body = '';
+        for await (const chunk of req) {
+            body += chunk;
+            if (Buffer.byteLength(body, 'utf8') > 2048) throw new Error();
+        }
+        if (body) {
+            const input = JSON.parse(body);
+            if (!input || typeof input !== 'object' || Array.isArray(input) ||
+                Object.keys(input).some(key => key !== 'conversationKind')) throw new Error();
+            if (input.conversationKind !== undefined) {
+                if (!['standard', 'plugin-studio'].includes(input.conversationKind)) throw new Error();
+                if (input.conversationKind === 'plugin-studio' && !require('./core/plugin-registry-routes').sameOrigin(req)) throw new Error();
+                conversationKind = input.conversationKind;
+            }
+        }
+    } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ error: 'Invalid conversation kind', code: 'CONVERSATION_KIND_INVALID' }));
+        return;
+    }
     const chatId = `chat-${require("node:crypto").randomUUID()}`;
     let initialSelection = getUserSettings(user.id).modelSelection;
     try {
@@ -497,7 +528,7 @@ if (req.method === "POST" && req.url === "/api/chats") {
         const catalog = await authorizedChatModelCatalog(config);
         initialSelection = require('./core/chat-model-selection').resolveInitialSelection(initialSelection, appDefault, catalog);
     } catch { /* A missing provider is represented as the application default. */ }
-    const selectionState = createChat(chatId, "New Chat", user.id, initialSelection);
+    const selectionState = createChat(chatId, "New Chat", user.id, initialSelection, conversationKind);
 
     res.writeHead(201, {
         "Content-Type": "application/json; charset=utf-8",
@@ -508,7 +539,8 @@ if (req.method === "POST" && req.url === "/api/chats") {
         title: "New Chat",
         revision: 0,
         modelSelection: selectionState.modelSelection,
-        modelSelectionRevision: selectionState.modelSelectionRevision
+        modelSelectionRevision: selectionState.modelSelectionRevision,
+        conversationKind: selectionState.conversationKind
     }));
     return;
 }
@@ -944,11 +976,15 @@ if (req.method === "PATCH" && /^\/api\/chats\/[^/?]+\/scroll$/.test(req.url)) {
 
             const clientRequest = JSON.parse(body);
             if (typeof clientRequest.chatId === 'string') {
-                const chatSelection = db.prepare('SELECT model_selection,model_selection_revision FROM chats WHERE id=? AND user_id=?')
+                const chatSelection = db.prepare('SELECT model_selection,model_selection_revision,conversation_kind FROM chats WHERE id=? AND user_id=?')
                     .get(clientRequest.chatId, user.id);
                 if (!chatSelection) {
                     res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
                     res.end(JSON.stringify({ error: 'Conversation not found', code: 'CHAT_NOT_FOUND' })); return;
+                }
+                if (chatSelection.conversation_kind === 'plugin-studio') {
+                    res.writeHead(409, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                    res.end(JSON.stringify({ error: 'Plugin Studio conversations do not support chat inference.', code: 'PLUGIN_STUDIO_INFERENCE_DISABLED' })); return;
                 }
                 let persisted, requested;
                 try {

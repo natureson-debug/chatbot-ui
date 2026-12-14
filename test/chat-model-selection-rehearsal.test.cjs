@@ -68,6 +68,14 @@ test('backup rehearsal validates a production-equivalent fixture and migrates on
     const report = JSON.parse(result.stdout.trim());
     assert.equal(report.success, true);
     assert.equal(report.migration, 'chat-model-selection-v1');
+    assert.deepEqual(report.pluginRegistry, {
+        identifier: 'plugin-registry-v1', schemaLedger: false, sourceSchema: 'unmigrated', migrationAppliedByRehearsal: true,
+        schemaVerified: true, expectedTables: ['chatbot_plugins','chatbot_plugin_versions'],
+        expectedIndexes: { chatbot_plugins_owner: ['owner_id','modified_at'], chatbot_plugin_versions_state: ['plugin_id','lifecycle_state'] },
+        expectedTriggers: ['chatbot_plugin_version_immutable','chatbot_plugin_active_version_retained','chatbot_plugin_active_version_not_deleted',
+            'chatbot_plugin_tested_version_not_deleted','chatbot_plugin_active_version_valid','chatbot_plugin_active_version_update_valid',
+            'chatbot_plugin_version_state_valid','chatbot_plugin_development_chat_valid']
+    });
     assert.equal(report.initialIntegrity, 'PASS');
     assert.equal(report.migratedIntegrity, 'PASS');
     assert.equal(report.foreignKeyCheck, 'PASS');
@@ -76,6 +84,9 @@ test('backup rehearsal validates a production-equivalent fixture and migrates on
     assert.equal(report.databaseAttachmentReferences, 1);
     assert.equal(report.idempotency, 'PASS');
     assert.equal(report.sourceBackupUnchanged, true);
+    assert.equal(report.originalManifestSha256, sha256(await fs.readFile(path.join(backupDir, 'manifest.json'))));
+    assert.equal(report.existingConversationsDefaultedToStandard, true);
+    assert.deepEqual(report.conversationKinds, { standard: 2 });
     assert.equal(sha256(await fs.readFile(databaseFile)), backupHash);
     const migrated = new DatabaseSync(report.disposableDatabase, { readOnly: true });
     try {
@@ -157,6 +168,17 @@ test('already-migrated rehearsal preserves independent selections and nonzero re
       INSERT INTO chats(id,title,user_id,model_selection,model_selection_revision) VALUES
         ('c1','one','u','{"providerId":"ollama","model":"vision-a"}',7),
         ('c2','two','u','{"providerId":"llama","model":"coding-b"}',19);`);
+    db.prepare("INSERT INTO chats(id,title,user_id,conversation_kind) VALUES('studio','Studio','u','plugin-studio')").run();
+    const registry = require('../core/plugin-registry');
+    const plugin = registry.createPlugin({ db, ownerId: 'u', name: 'Synthetic plugin', description: 'Rehearsal only', developmentChatId: 'studio',
+        id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', now: '2026-01-01T00:00:00.000Z' });
+    const manifest = { manifestVersion: 1, pluginId: plugin.pluginId, version: '1.0.0', apiVersion: '1', name: 'Synthetic plugin',
+        description: 'Rehearsal only', entryPoint: 'plugin/v1', runtime: { kind: 'declarative' },
+        inputSchema: { type: 'object', additionalProperties: false, properties: {}, required: [] },
+        outputSchema: { type: 'object', additionalProperties: false, properties: {}, required: [] },
+        permissions: { network: [], filesystem: [], database: [] } };
+    registry.createVersion({ db, ownerId: 'u', pluginId: plugin.pluginId, manifest,
+        definition: { definitionVersion: 1, outputs: {} }, now: '2026-01-02T00:00:00.000Z' });
     db.close();
     const originalHash = sha256(await fs.readFile(databaseFile));
     await writeEmptyAttachmentManifest(backupDir, databaseFile);
@@ -165,7 +187,17 @@ test('already-migrated rehearsal preserves independent selections and nonzero re
     assert.equal(result.status, 0, result.stderr);
     const report = JSON.parse(result.stdout.trim());
     assert.equal(report.sourceSchema, 'fully-migrated');
+    assert.equal(report.sourceBackupUnchanged, true);
+    assert.equal(report.originalManifestSha256, sha256(await fs.readFile(path.join(backupDir, 'manifest.json'))));
     assert.equal(report.migrationAppliedByRehearsal, false);
+    assert.deepEqual(report.pluginRegistry, {
+        identifier: 'plugin-registry-v1', schemaLedger: false, sourceSchema: 'fully-migrated', migrationAppliedByRehearsal: false,
+        schemaVerified: true, expectedTables: ['chatbot_plugins','chatbot_plugin_versions'],
+        expectedIndexes: { chatbot_plugins_owner: ['owner_id','modified_at'], chatbot_plugin_versions_state: ['plugin_id','lifecycle_state'] },
+        expectedTriggers: ['chatbot_plugin_version_immutable','chatbot_plugin_active_version_retained','chatbot_plugin_active_version_not_deleted',
+            'chatbot_plugin_tested_version_not_deleted','chatbot_plugin_active_version_valid','chatbot_plugin_active_version_update_valid',
+            'chatbot_plugin_version_state_valid','chatbot_plugin_development_chat_valid']
+    });
     assert.deepEqual(report.backfill, { status: 'UNVERIFIABLE_NO_PRE_MIGRATION_SNAPSHOT' });
     assert.equal(report.idempotency, 'PASS');
     assert.deepEqual(report.initializerAddedTables, []);
@@ -175,7 +207,13 @@ test('already-migrated rehearsal preserves independent selections and nonzero re
         const selections = migrated.prepare('SELECT id,model_selection,model_selection_revision FROM chats ORDER BY id').all().map(row => ({ ...row }));
         assert.deepEqual(selections, [
             { id: 'c1', model_selection: '{"providerId":"ollama","model":"vision-a"}', model_selection_revision: 7 },
-            { id: 'c2', model_selection: '{"providerId":"llama","model":"coding-b"}', model_selection_revision: 19 }
+            { id: 'c2', model_selection: '{"providerId":"llama","model":"coding-b"}', model_selection_revision: 19 },
+            { id: 'studio', model_selection: null, model_selection_revision: 0 }
+        ]);
+        assert.equal(migrated.prepare("SELECT COUNT(*) AS n FROM chatbot_plugins WHERE plugin_id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'").get().n, 1);
+        assert.equal(migrated.prepare("SELECT COUNT(*) AS n FROM chatbot_plugin_versions WHERE plugin_id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' AND lifecycle_state='Draft'").get().n, 1);
+        assert.deepEqual(migrated.prepare('SELECT conversation_kind,COUNT(*) AS n FROM chats GROUP BY conversation_kind ORDER BY conversation_kind').all().map(row => ({ ...row })), [
+            { conversation_kind: 'plugin-studio', n: 1 }, { conversation_kind: 'standard', n: 2 }
         ]);
         assert.equal(migrated.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
     } finally { migrated.close(); }
@@ -199,6 +237,27 @@ test('partial selection schema is rejected before initializer execution', async 
     assert.equal(report.error.schema.classification, 'partial');
     assert.deepEqual(report.error.schema.differences.missingColumns, ['chats.model_selection_revision']);
     assert.deepEqual(report.error.schema.additionalMigrationsAppliedByRehearsal, []);
+});
+
+test('partial Plugin Studio registry schema is rejected with sanitized object diagnostics', async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'plugin-registry-rehearsal-partial-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const backupDir = path.join(root, 'backup'), workRoot = path.join(root, 'work');
+    await fs.mkdir(path.join(backupDir, 'attachments'), { recursive: true }); await fs.mkdir(workRoot);
+    const databaseFile = path.join(backupDir, 'chatbot.db'), db = new DatabaseSync(databaseFile);
+    require('../core/database-schema').initializeSchema(db);
+    db.exec('DROP TRIGGER chatbot_plugin_development_chat_valid'); db.close();
+    await writeEmptyAttachmentManifest(backupDir, databaseFile);
+    const result = spawnSync(process.execPath, [path.join(__dirname, 'support', 'rehearse-chat-model-selection.cjs'),
+        '--backup-dir', backupDir, '--work-root', workRoot], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    const diagnostic = JSON.parse(result.stderr.trim());
+    assert.equal(diagnostic.stage, 'PLUGIN_SCHEMA_CLASSIFICATION');
+    assert.equal(diagnostic.error.code, 'PLUGIN_SCHEMA_PARTIAL');
+    assert.equal(diagnostic.error.schema.classification, 'partial');
+    assert.deepEqual(diagnostic.error.schema.differences.missingTriggers, ['chatbot_plugin_development_chat_valid']);
+    assert.deepEqual(diagnostic.disposableDatabase, { created: true, retained: true });
+    assert.doesNotMatch(result.stderr, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 });
 
 test('backup and managed preflight paths do not import or invoke schema initialization', () => {

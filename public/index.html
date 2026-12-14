@@ -69,6 +69,7 @@
         <div class="controls">
             <div class="action-group">
                 <button id="newChat" type="button">New Chat</button>
+                <button id="newPluginStudio" type="button">Plugin Studio</button>
                 <button id="logoutButton" type="button">Logout</button>
                 <button id="adminConsoleButton" type="button" hidden>Console</button>
     
@@ -89,7 +90,7 @@
 <label><input id="useTools" type="checkbox" disabled>Allow approved read-only tools for this request</label>
 <p>Skill instructions, documents and search results cannot grant tool permissions. Images require a vision-capable connection.</p>
 </section>
-<div class="chat-model-picker"><label for="chatModelSelect">AI model</label><select id="chatModelSelect" aria-describedby="chatModelStatus"><option value="">Application default</option></select><small id="chatModelStatus" role="status">Existing conversation history is retained when switching models.</small></div>
+<div id="chatModelPickerHome"><div class="chat-model-picker"><label for="chatModelSelect">AI model</label><select id="chatModelSelect" aria-describedby="chatModelStatus"><option value="">Application default</option></select><small id="chatModelStatus" role="status">Existing conversation history is retained when switching models.</small></div></div>
 <section class="settings">
         <label for="defaultChatModelSelect">Default model for new conversations</label>
         <select id="defaultChatModelSelect"><option value="">Application default</option></select>
@@ -152,6 +153,14 @@
     <div class="chat-shell">
         <aside id="chatList" aria-label="Chat list"></aside>
         <main id="chat"></main>
+        <section id="pluginStudioView" class="plugin-studio-view" aria-label="Plugin Studio" hidden>
+            <div class="plugin-studio-heading">
+                <div><p class="plugin-studio-kicker">PRIVATE DEVELOPMENT SPACE</p><h1 id="pluginStudioTitle">Plugin Studio</h1></div>
+                <div id="studioModelSlot" class="studio-model-slot"></div>
+            </div>
+            <p id="pluginStudioStatus" class="plugin-studio-status" role="status" aria-live="polite"></p>
+            <div id="pluginStudioContent" class="plugin-studio-content"></div>
+        </section>
     </div>
 
     <div id="chatContextMenu" class="chat-context-menu" role="menu" hidden>

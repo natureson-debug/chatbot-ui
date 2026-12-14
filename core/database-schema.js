@@ -17,7 +17,9 @@ db.exec(`
     CREATE TABLE IF NOT EXISTS chats (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
-        scroll_top INTEGER NOT NULL DEFAULT 0
+        scroll_top INTEGER NOT NULL DEFAULT 0,
+        conversation_kind TEXT NOT NULL DEFAULT 'standard'
+            CHECK (conversation_kind IN ('standard', 'plugin-studio'))
     );
 
     CREATE TABLE IF NOT EXISTS messages (
@@ -60,6 +62,15 @@ if (!userSettingsColumns.some((column) => column.name === "theme")) {
         ADD COLUMN theme TEXT NOT NULL DEFAULT 'dark'
             CHECK (theme IN ('dark', 'light', 'normal-dark', 'normal-light'))
     `);
+}
+// MP10B.1: legacy conversations remain Standard Chat. This additive column
+// also validates all future writes, including callers outside the HTTP API.
+{
+    const columns = db.prepare('PRAGMA table_info(chats)').all();
+    if (!columns.some(column => column.name === 'conversation_kind')) {
+        db.exec(`ALTER TABLE chats ADD COLUMN conversation_kind TEXT NOT NULL DEFAULT 'standard'
+            CHECK (conversation_kind IN ('standard', 'plugin-studio'))`);
+    }
 }
 
 if (!userSettingsColumns.some(column=>column.name==='model_selection')) {
@@ -266,6 +277,98 @@ if (!messageColumns.some((column) => column.name === "display_content")) {
  );
  CREATE INDEX IF NOT EXISTS gpu_telemetry_time_idx ON gpu_telemetry(sampled_at_unix_ms DESC);
  CREATE INDEX IF NOT EXISTS gpu_telemetry_gpu_time_idx ON gpu_telemetry(gpu_index, sampled_at_unix_ms DESC);`);
+ // MP10B.1 private plugin metadata registry. Definitions are stored as bounded
+ // JSON and are never evaluated by this schema or registry implementation.
+ db.exec(`
+ CREATE TABLE IF NOT EXISTS chatbot_plugins (
+  plugin_id TEXT PRIMARY KEY CHECK(length(plugin_id) BETWEEN 1 AND 80),
+  owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility='private'),
+  name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 80),
+  description TEXT NOT NULL DEFAULT '' CHECK(length(description) <= 500),
+  development_chat_id TEXT REFERENCES chats(id) ON DELETE SET NULL,
+  active_version TEXT,
+  deleted_at TEXT,
+  created_at TEXT NOT NULL,
+  modified_at TEXT NOT NULL,
+  UNIQUE(plugin_id, owner_id)
+ );
+ CREATE INDEX IF NOT EXISTS chatbot_plugins_owner ON chatbot_plugins(owner_id, modified_at DESC);
+ CREATE TABLE IF NOT EXISTS chatbot_plugin_versions (
+  plugin_id TEXT NOT NULL REFERENCES chatbot_plugins(plugin_id) ON DELETE CASCADE,
+  version TEXT NOT NULL CHECK(length(version) BETWEEN 1 AND 64),
+  manifest_version INTEGER NOT NULL CHECK(manifest_version = 1),
+  runtime_kind TEXT NOT NULL CHECK(runtime_kind IN ('declarative', 'isolated-executable')),
+  manifest_json TEXT NOT NULL CHECK(length(manifest_json) <= 65536),
+  definition_json TEXT NOT NULL CHECK(length(definition_json) <= 262144),
+  manifest_hash TEXT NOT NULL CHECK(length(manifest_hash) = 64 AND manifest_hash NOT GLOB '*[^0-9a-f]*'),
+  definition_hash TEXT NOT NULL CHECK(length(definition_hash) = 64 AND definition_hash NOT GLOB '*[^0-9a-f]*'),
+  lifecycle_state TEXT NOT NULL DEFAULT 'Draft'
+   CHECK(lifecycle_state IN ('Draft','Testing','Approved','Active','Disabled','Failed')),
+  approved_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  approved_at TEXT,
+  approval_test_run_id TEXT,
+  approval_evidence_hash TEXT CHECK(approval_evidence_hash IS NULL OR
+   (length(approval_evidence_hash)=64 AND approval_evidence_hash NOT GLOB '*[^0-9a-f]*')),
+  created_at TEXT NOT NULL,
+  modified_at TEXT NOT NULL,
+  PRIMARY KEY(plugin_id, version)
+ );
+ CREATE INDEX IF NOT EXISTS chatbot_plugin_versions_state ON chatbot_plugin_versions(plugin_id, lifecycle_state);
+ CREATE TRIGGER IF NOT EXISTS chatbot_plugin_version_immutable
+ BEFORE UPDATE OF version, manifest_version, runtime_kind, manifest_json, definition_json,
+  manifest_hash, definition_hash ON chatbot_plugin_versions
+ WHEN OLD.lifecycle_state <> 'Draft' OR NEW.lifecycle_state <> 'Draft'
+ BEGIN SELECT RAISE(ABORT, 'plugin version content is immutable'); END;
+ CREATE TRIGGER IF NOT EXISTS chatbot_plugin_active_version_retained
+ BEFORE UPDATE OF lifecycle_state ON chatbot_plugin_versions
+ WHEN OLD.lifecycle_state='Active' AND NEW.lifecycle_state<>'Active' AND EXISTS (
+  SELECT 1 FROM chatbot_plugins p WHERE p.plugin_id=OLD.plugin_id AND p.active_version=OLD.version
+ )
+ BEGIN SELECT RAISE(ABORT, 'clear active plugin pointer before deactivation'); END;
+ CREATE TRIGGER IF NOT EXISTS chatbot_plugin_active_version_not_deleted
+ BEFORE DELETE ON chatbot_plugin_versions
+ WHEN EXISTS (SELECT 1 FROM chatbot_plugins p WHERE p.plugin_id=OLD.plugin_id AND p.active_version=OLD.version)
+ BEGIN SELECT RAISE(ABORT, 'active plugin version cannot be deleted'); END;
+ CREATE TRIGGER IF NOT EXISTS chatbot_plugin_tested_version_not_deleted
+ BEFORE DELETE ON chatbot_plugin_versions
+ WHEN OLD.lifecycle_state <> 'Draft'
+ BEGIN SELECT RAISE(ABORT, 'tested plugin version is immutable'); END;
+ CREATE TRIGGER IF NOT EXISTS chatbot_plugin_active_version_valid
+ BEFORE INSERT ON chatbot_plugins
+ WHEN NEW.active_version IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM chatbot_plugin_versions v WHERE v.plugin_id=NEW.plugin_id
+   AND v.version=NEW.active_version AND v.lifecycle_state='Active'
+ )
+ BEGIN SELECT RAISE(ABORT, 'active plugin version is invalid'); END;
+ CREATE TRIGGER IF NOT EXISTS chatbot_plugin_active_version_update_valid
+ BEFORE UPDATE OF active_version ON chatbot_plugins
+ WHEN NEW.active_version IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM chatbot_plugin_versions v WHERE v.plugin_id=NEW.plugin_id
+   AND v.version=NEW.active_version AND v.lifecycle_state='Active'
+ )
+ BEGIN SELECT RAISE(ABORT, 'active plugin version is invalid'); END;
+ CREATE TRIGGER IF NOT EXISTS chatbot_plugin_version_state_valid
+ BEFORE UPDATE OF lifecycle_state ON chatbot_plugin_versions
+ WHEN NOT (
+  OLD.lifecycle_state=NEW.lifecycle_state OR
+  (OLD.lifecycle_state='Draft' AND NEW.lifecycle_state='Testing') OR
+  (OLD.lifecycle_state='Testing' AND NEW.lifecycle_state IN ('Approved','Failed')) OR
+  (OLD.lifecycle_state='Approved' AND NEW.lifecycle_state IN ('Active','Disabled')) OR
+  (OLD.lifecycle_state='Active' AND NEW.lifecycle_state='Disabled') OR
+  (OLD.lifecycle_state='Disabled' AND NEW.lifecycle_state='Active')
+ )
+ BEGIN SELECT RAISE(ABORT, 'invalid plugin lifecycle transition'); END;
+ `);
+ // Association is checked here as well as by the registry service, so a
+ // plugin cannot be attached to another owner's or a standard conversation.
+ db.exec(`CREATE TRIGGER IF NOT EXISTS chatbot_plugin_development_chat_valid
+ BEFORE INSERT ON chatbot_plugins
+ WHEN NEW.development_chat_id IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM chats c WHERE c.id=NEW.development_chat_id AND c.user_id=NEW.owner_id
+   AND c.conversation_kind='plugin-studio'
+ )
+ BEGIN SELECT RAISE(ABORT, 'plugin development conversation is invalid'); END;`);
  require('./image-schema').migrate(db);
  db.exec('COMMIT');
  } catch(error) { if(db.isTransaction)db.exec('ROLLBACK'); throw error; }

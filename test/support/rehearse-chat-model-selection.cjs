@@ -12,15 +12,42 @@ const ATTACHMENT_REF = /\[Chatbot attachment: ([a-f0-9-]{36})\]/g;
 const SECRET_FREE_REASONS = new Set([
     'INVALID_ARGUMENTS', 'UNSAFE_PATH', 'MANIFEST_INVALID', 'DATABASE_HASH_MISMATCH', 'ATTACHMENT_HASH_MISMATCH',
     'BACKUP_INTEGRITY_FAILED', 'BACKUP_FOREIGN_KEY_FAILED', 'UNEXPECTED_MIGRATED_SCHEMA', 'MIGRATION_FAILED',
-    'MIGRATION_SCHEMA_FAILED', 'DATA_PRESERVATION_FAILED', 'BACKFILL_FAILED', 'IDEMPOTENCY_FAILED', 'BACKUP_CHANGED'
+    'MIGRATION_SCHEMA_FAILED', 'DATA_PRESERVATION_FAILED', 'BACKFILL_FAILED', 'IDEMPOTENCY_FAILED', 'BACKUP_CHANGED',
+    'PLUGIN_SCHEMA_PARTIAL', 'PLUGIN_SCHEMA_INCOMPATIBLE', 'PLUGIN_SCHEMA_FAILED', 'CONVERSATION_KIND_FAILED'
 ]);
 const DIAGNOSTIC_STAGES = new Set([
     'ARGUMENT_VALIDATION',
     'BACKUP_MANIFEST_VALIDATION', 'DATABASE_HASH_VERIFICATION', 'ATTACHMENT_VERIFICATION',
     'DISPOSABLE_DIRECTORY_CREATION', 'DATABASE_COPY', 'INITIAL_DATABASE_INTEGRITY',
     'SCHEMA_MIGRATION_EXECUTION', 'POST_MIGRATION_INTEGRITY', 'EXISTING_RECORD_COMPARISON',
-    'MODEL_SELECTION_BACKFILL', 'MIGRATION_IDEMPOTENCY', 'ORIGINAL_BACKUP_INTEGRITY'
+    'MODEL_SELECTION_BACKFILL', 'PLUGIN_SCHEMA_CLASSIFICATION', 'PLUGIN_SCHEMA_VERIFICATION',
+    'CONVERSATION_KIND_VERIFICATION', 'MIGRATION_IDEMPOTENCY', 'ORIGINAL_BACKUP_INTEGRITY'
 ]);
+const PLUGIN_TABLE_COLUMNS = {
+    chatbot_plugins: [
+        ['plugin_id','TEXT',0,1,null],['owner_id','TEXT',1,0,null],['visibility','TEXT',1,0,"'private'"],
+        ['name','TEXT',1,0,null],['description','TEXT',1,0,"''"],['development_chat_id','TEXT',0,0,null],
+        ['active_version','TEXT',0,0,null],['deleted_at','TEXT',0,0,null],['created_at','TEXT',1,0,null],['modified_at','TEXT',1,0,null]
+    ],
+    chatbot_plugin_versions: [
+        ['plugin_id','TEXT',1,1,null],['version','TEXT',1,2,null],['manifest_version','INTEGER',1,0,null],
+        ['runtime_kind','TEXT',1,0,null],['manifest_json','TEXT',1,0,null],['definition_json','TEXT',1,0,null],
+        ['manifest_hash','TEXT',1,0,null],['definition_hash','TEXT',1,0,null],['lifecycle_state','TEXT',1,0,"'Draft'"],
+        ['approved_by','TEXT',0,0,null],['approved_at','TEXT',0,0,null],['approval_test_run_id','TEXT',0,0,null],
+        ['approval_evidence_hash','TEXT',0,0,null],['created_at','TEXT',1,0,null],['modified_at','TEXT',1,0,null]
+    ]
+};
+const PLUGIN_INDEXES = { chatbot_plugins_owner: ['owner_id','modified_at'], chatbot_plugin_versions_state: ['plugin_id','lifecycle_state'] };
+const PLUGIN_TRIGGERS = {
+    chatbot_plugin_version_immutable: ['before update of version','old.lifecycle_state <> \'draft\''],
+    chatbot_plugin_active_version_retained: ['before update of lifecycle_state','old.lifecycle_state=\'active\''],
+    chatbot_plugin_active_version_not_deleted: ['before delete on chatbot_plugin_versions','active plugin version cannot be deleted'],
+    chatbot_plugin_tested_version_not_deleted: ['old.lifecycle_state <> \'draft\''],
+    chatbot_plugin_active_version_valid: ['before insert on chatbot_plugins','new.active_version is not null'],
+    chatbot_plugin_active_version_update_valid: ['before update of active_version on chatbot_plugins'],
+    chatbot_plugin_version_state_valid: ['invalid plugin lifecycle transition'],
+    chatbot_plugin_development_chat_valid: ['new.development_chat_id is not null','conversation_kind=\'plugin-studio\'']
+};
 function sha256(bytes) { return crypto.createHash('sha256').update(bytes).digest('hex'); }
 function contains(parent, child) {
     const rel = path.relative(parent, child);
@@ -286,6 +313,80 @@ function classifySelectionSchema(db) {
     return { classification, schema };
 }
 
+function registrySchemaDetails(db) {
+    const names = new Set(tableNames(db));
+    const objectNames = new Set(db.prepare("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").all()
+        .map(row => `${row.type}:${row.name}`));
+    const presentTableCount = Object.keys(PLUGIN_TABLE_COLUMNS).filter(name => names.has(name)).length;
+    const presentObjectCount = Object.keys(PLUGIN_INDEXES).filter(name => objectNames.has(`index:${name}`)).length +
+        Object.keys(PLUGIN_TRIGGERS).filter(name => objectNames.has(`trigger:${name}`)).length;
+    const whollyAbsent = presentTableCount === 0 && presentObjectCount === 0;
+    const differences = { missingTables: [], missingColumns: [], unexpectedColumns: [], modifiedColumns: [], missingIndexes: [], modifiedIndexes: [], missingTriggers: [], modifiedTriggers: [], missingConstraints: [] };
+    for (const [table, expected] of Object.entries(PLUGIN_TABLE_COLUMNS)) {
+        if (!names.has(table)) { differences.missingTables.push(table); continue; }
+        const actual = db.prepare(`PRAGMA table_info("${table}")`).all();
+        for (let i = 0; i < expected.length; i++) {
+            const [name, type, notNull, pk, defaultValue] = expected[i], column = actual[i];
+            if (!column || column.name !== name) { differences.missingColumns.push(`${table}.${name}`); continue; }
+            const actualDefault = column.dflt_value == null ? null : String(column.dflt_value);
+            if (String(column.type).toUpperCase() !== type || Number(column.notnull) !== notNull || Number(column.pk) !== pk || actualDefault !== defaultValue) {
+                differences.modifiedColumns.push({ table, name, expected: { type, notNull, primaryKey: pk, default: defaultValue }, actual: {
+                    type: String(column.type || '').slice(0,64), notNull: Number(column.notnull), primaryKey: Number(column.pk),
+                    default: actualDefault == null ? null : (actualDefault === defaultValue ? actualDefault : '[redacted literal]')
+                } });
+            }
+        }
+        if (actual.length > expected.length) for (const column of actual.slice(expected.length)) differences.unexpectedColumns.push(`${table}.${String(column.name).slice(0,128)}`);
+    }
+    for (const [name, expectedColumns] of Object.entries(PLUGIN_INDEXES)) {
+        if (!objectNames.has(`index:${name}`)) { differences.missingIndexes.push(name); continue; }
+        const actualColumns = db.prepare(`PRAGMA index_info("${name}")`).all().map(row => row.name);
+        if (JSON.stringify(actualColumns) !== JSON.stringify(expectedColumns)) differences.modifiedIndexes.push(name);
+    }
+    const triggerSql = new Map(db.prepare("SELECT name,lower(sql) AS sql FROM sqlite_schema WHERE type='trigger'").all().map(row => [row.name, String(row.sql || '').replace(/\s+/g,' ')]));
+    for (const [name, requiredParts] of Object.entries(PLUGIN_TRIGGERS)) {
+        const sql = triggerSql.get(name);
+        if (!sql) { differences.missingTriggers.push(name); continue; }
+        if (requiredParts.some(part => !sql.includes(part))) differences.modifiedTriggers.push(name);
+    }
+    const tableSql = new Map(db.prepare("SELECT name,lower(sql) AS sql FROM sqlite_schema WHERE type='table'").all().map(row => [row.name, String(row.sql || '').replace(/\s+/g,' ')]));
+    const constraintParts = {
+        chatbot_plugins: ["check(length(plugin_id) between 1 and 80)", "check(visibility='private')", 'unique(plugin_id, owner_id)',
+            'references users(id) on delete cascade', 'references chats(id) on delete set null'],
+        chatbot_plugin_versions: ['check(manifest_version = 1)', "check(runtime_kind in ('declarative', 'isolated-executable'))",
+            "check(lifecycle_state in ('draft','testing','approved','active','disabled','failed'))", 'primary key(plugin_id, version)',
+            'check(length(manifest_json) <= 65536)', 'check(length(definition_json) <= 262144)',
+            'references chatbot_plugins(plugin_id) on delete cascade', 'references users(id) on delete set null']
+    };
+    for (const [table, parts] of Object.entries(constraintParts)) {
+        const sql = tableSql.get(table) || '';
+        for (const part of parts) if (!sql.includes(part)) differences.missingConstraints.push(`${table}:${part.replace(/[^a-z0-9_]+/g,'_').slice(0,60)}`);
+    }
+    const hasDiff = Object.values(differences).some(items => items.length);
+    const structuralDiff = differences.unexpectedColumns.length || differences.modifiedColumns.length || differences.modifiedIndexes.length || differences.modifiedTriggers.length || differences.missingConstraints.length;
+    const classification = whollyAbsent ? 'unmigrated' : hasDiff ? (structuralDiff ? 'incompatible' : 'partial') : 'fully-migrated';
+    return {
+        classification,
+        identifier: 'plugin-registry-v1',
+        initializer: 'core/database-schema.js initializeSchema',
+        schemaLedger: false,
+        expected: { tables: Object.keys(PLUGIN_TABLE_COLUMNS), indexes: PLUGIN_INDEXES, triggers: Object.keys(PLUGIN_TRIGGERS) },
+        actual: { tables: Object.keys(PLUGIN_TABLE_COLUMNS).filter(name => names.has(name)), indexes: Object.keys(PLUGIN_INDEXES).filter(name => objectNames.has(`index:${name}`)),
+            triggers: Object.keys(PLUGIN_TRIGGERS).filter(name => objectNames.has(`trigger:${name}`)),
+            columns: Object.fromEntries(Object.keys(PLUGIN_TABLE_COLUMNS).filter(name => names.has(name)).map(name => [name, columnDefinitions(db, name)])) },
+        differences
+    };
+}
+
+function assertPluginRegistrySchema(db) {
+    const details = registrySchemaDetails(db);
+    if (details.classification !== 'fully-migrated') {
+        const error = new Error(details.classification === 'partial' ? 'PLUGIN_SCHEMA_PARTIAL' : 'PLUGIN_SCHEMA_INCOMPATIBLE');
+        error.code = error.message; error.details = { schema: details }; throw error;
+    }
+    return details;
+}
+
 async function rehearse({ backupDir, workRoot }) {
     const state = { stage: 'BACKUP_MANIFEST_VALIDATION', disposableDir: null, disposableDb: null, db: null };
     try {
@@ -295,7 +396,9 @@ async function rehearse({ backupDir, workRoot }) {
             path.resolve(path.join(backupDir, 'chatbot.db')).toLowerCase() === APP_DB.toLowerCase()) throw new Error('UNSAFE_PATH');
         const manifestPath = path.join(backupDir, 'manifest.json');
         await assertPlainPath(manifestPath);
-        const manifest = parseManifest(JSON.parse(await fs.readFile(manifestPath, 'utf8')));
+        const manifestBytes = await fs.readFile(manifestPath);
+        const manifestSha256 = sha256(manifestBytes);
+        const manifest = parseManifest(JSON.parse(manifestBytes.toString('utf8')));
         const sourceDb = path.join(backupDir, manifest.database.file);
         state.stage = 'DATABASE_HASH_VERIFICATION';
         await assertPlainPath(sourceDb);
@@ -334,6 +437,14 @@ async function rehearse({ backupDir, workRoot }) {
             throw error;
         }
         const wasAlreadyMigrated = selectionSchema.classification === 'fully-migrated';
+        state.stage = 'PLUGIN_SCHEMA_CLASSIFICATION';
+        const pluginSchema = registrySchemaDetails(db);
+        if (pluginSchema.classification === 'partial' || pluginSchema.classification === 'incompatible') {
+            const error = new Error(pluginSchema.classification === 'partial' ? 'PLUGIN_SCHEMA_PARTIAL' : 'PLUGIN_SCHEMA_INCOMPATIBLE');
+            error.code = error.message; error.details = { schema: pluginSchema }; throw error;
+        }
+        const pluginSchemaWasAlreadyMigrated = pluginSchema.classification === 'fully-migrated';
+        const conversationKindWasPresent = originalColumns.chats?.includes('conversation_kind') === true;
         const beforeExistingData = originalDataSnapshot(db, before.tables, originalColumns);
         state.stage = 'SCHEMA_MIGRATION_EXECUTION';
         const schemaSource = path.resolve(__dirname, '../../core/database-schema.js');
@@ -344,6 +455,12 @@ async function rehearse({ backupDir, workRoot }) {
         integrity(db);
         assertSelectionSchema(db);
         verifyDatabaseAttachmentReferences(db, manifest.attachments.files, manifest.attachments.databaseReferences);
+        state.stage = 'PLUGIN_SCHEMA_VERIFICATION';
+        const verifiedPluginSchema = assertPluginRegistrySchema(db);
+        state.stage = 'CONVERSATION_KIND_VERIFICATION';
+        const kinds = db.prepare('SELECT conversation_kind,COUNT(*) AS count FROM chats GROUP BY conversation_kind ORDER BY conversation_kind').all();
+        if (kinds.some(row => !['standard','plugin-studio'].includes(row.conversation_kind)) ||
+            (!conversationKindWasPresent && kinds.some(row => row.conversation_kind !== 'standard'))) throw new Error('CONVERSATION_KIND_FAILED');
         const initializedTables = tableNames(db);
         const initializerAddedTables = initializedTables.filter(name => !before.tables.includes(name)).sort();
         const initializerAddedColumns = initializedTables.flatMap(table => {
@@ -361,21 +478,31 @@ async function rehearse({ backupDir, workRoot }) {
         state.stage = 'MIGRATION_IDEMPOTENCY';
         require('../../core/database-schema').initializeSchema(db);
         integrity(db);
+        assertPluginRegistrySchema(db);
         const twice = { logical: logicalSnapshot(db), schema: sqliteSchemaHash(db) };
         if (JSON.stringify(once) !== JSON.stringify(twice)) throw new Error('IDEMPOTENCY_FAILED');
         state.stage = 'ORIGINAL_BACKUP_INTEGRITY';
+        if (sha256(await fs.readFile(manifestPath)) !== manifestSha256) throw new Error('BACKUP_CHANGED');
         const sourceBytesAfter = await fs.readFile(sourceDb);
         if (sourceBytesAfter.length !== manifest.database.size || sha256(sourceBytesAfter) !== manifest.database.sha256) throw new Error('BACKUP_CHANGED');
+        await verifyAttachmentManifest(backupDir, manifest.attachments.files);
         state.db.close(); state.db = null;
         return {
             success: true, migration: wasAlreadyMigrated ? 'chat-model-selection-v1-already-present' : 'chat-model-selection-v1',
             sourceSchema: selectionSchema.classification, backupReference: path.basename(backupDir),
             disposableDatabase: disposableDb, originalBackupSha256: manifest.database.sha256,
+            originalManifestSha256: manifestSha256,
             sourceBackupUnchanged: true, initialIntegrity: 'PASS', migratedIntegrity: 'PASS', foreignKeyCheck: 'PASS',
             originalTablesPreserved: true, existingDataSha256: afterExistingData,
             countsBefore: beforeExistingData, countsAfter: afterExistingData, backfill,
             schemaVerified: true, revisionDefault: 0, idempotency: 'PASS',
             migrationAppliedByRehearsal: !wasAlreadyMigrated,
+            pluginRegistry: { identifier: 'plugin-registry-v1', schemaLedger: false,
+                sourceSchema: pluginSchema.classification, migrationAppliedByRehearsal: !pluginSchemaWasAlreadyMigrated,
+                schemaVerified: true, expectedTables: verifiedPluginSchema.expected.tables,
+                expectedIndexes: verifiedPluginSchema.expected.indexes, expectedTriggers: verifiedPluginSchema.expected.triggers },
+            conversationKinds: Object.fromEntries(kinds.map(row => [row.conversation_kind, row.count])),
+            existingConversationsDefaultedToStandard: !conversationKindWasPresent,
             initializerAddedTables, initializerAddedColumns,
             attachmentReferencesVerified: true, databaseAttachmentReferences: referenceCount
         };
@@ -459,4 +586,5 @@ if (require.main === module) {
     })();
 }
 
-module.exports = { rehearse, logicalSnapshot, originalDataSnapshot, verifyBackfill, assertSelectionSchema, expectedAttachmentPaths, sanitizeMessage, repositoryFrames, preMigrationSchemaDetails };
+module.exports = { rehearse, logicalSnapshot, originalDataSnapshot, verifyBackfill, assertSelectionSchema, assertPluginRegistrySchema,
+    registrySchemaDetails, expectedAttachmentPaths, sanitizeMessage, repositoryFrames, preMigrationSchemaDetails };
