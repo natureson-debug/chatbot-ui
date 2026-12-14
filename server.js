@@ -216,6 +216,16 @@ const server = http.createServer(
         });
         if (await pluginRoute(req, res)) return;
     }
+    if (req.url.split('?')[0] === '/api/plugin-studio/chat') {
+        const studioInference = require('./core/plugin-studio-inference').createRoute({
+            db, connections, providers,
+            authenticate: request => getAuthenticatedUser(request),
+            revalidate: (request, original) => getAuthenticatedUser(request)?.id === original.id,
+            getLegacyProvider: config => config.defaultId === 'legacy-local' ? buildLegacyProvider() : null,
+            getGenerationSettings: userId => getUserSettings(userId)
+        });
+        if (await studioInference(req, res)) return;
+    }
 
     // Health check
     if (req.method === "GET" && req.url === "/health") {

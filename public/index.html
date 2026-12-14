@@ -160,6 +160,19 @@
             </div>
             <p id="pluginStudioStatus" class="plugin-studio-status" role="status" aria-live="polite"></p>
             <div id="pluginStudioContent" class="plugin-studio-content"></div>
+            <section id="pluginStudioConversation" class="plugin-studio-conversation" aria-label="Plugin development conversation" hidden>
+                <h2>Development conversation</h2>
+                <div id="pluginStudioMessages" class="plugin-studio-messages" aria-live="polite"></div>
+                <form id="pluginStudioComposer" class="plugin-studio-composer">
+                    <label for="pluginStudioPrompt">Message the local development model</label>
+                    <textarea id="pluginStudioPrompt" rows="3" maxlength="65536" placeholder="Describe the plugin behavior or ask a design question"></textarea>
+                    <div class="plugin-studio-composer-actions">
+                        <span id="pluginStudioInferenceStatus" role="status" aria-live="polite">Messages use this conversation’s selected local model.</span>
+                        <button id="pluginStudioSend" type="submit">Send</button>
+                        <button id="pluginStudioStop" type="button" hidden>Stop</button>
+                    </div>
+                </form>
+            </section>
         </section>
     </div>
 

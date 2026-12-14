@@ -10,6 +10,13 @@ const pluginStudioView = document.getElementById('pluginStudioView');
 const pluginStudioContent = document.getElementById('pluginStudioContent');
 const pluginStudioTitle = document.getElementById('pluginStudioTitle');
 const pluginStudioStatus = document.getElementById('pluginStudioStatus');
+const pluginStudioConversation = document.getElementById('pluginStudioConversation');
+const pluginStudioMessages = document.getElementById('pluginStudioMessages');
+const pluginStudioComposer = document.getElementById('pluginStudioComposer');
+const pluginStudioPrompt = document.getElementById('pluginStudioPrompt');
+const pluginStudioSend = document.getElementById('pluginStudioSend');
+const pluginStudioStop = document.getElementById('pluginStudioStop');
+const pluginStudioInferenceStatus = document.getElementById('pluginStudioInferenceStatus');
 const studioModelSlot = document.getElementById('studioModelSlot');
 const chatModelPicker = document.querySelector('.chat-model-picker');
 const chatModelPickerHome = document.getElementById('chatModelPickerHome');
@@ -17,6 +24,7 @@ const chatFooter = document.querySelector('footer');
 let studioViewMode = null;
 let studioRenderSequence = 0;
 const selectedStudioPlugins = new Map();
+let activeStudioGeneration = null;
 const settingsToggle = document.getElementById("settingsToggle");
 const settingsPanel = document.getElementById("settingsPanel");
 const routingPreferencesScript=document.createElement('script');routingPreferencesScript.src='/routing-preferences.js';document.head.appendChild(routingPreferencesScript);
@@ -760,7 +768,7 @@ async function renderPluginStudioConversation(chatId, requestedPluginId, request
         }
         const plugins = [...grouped.values()];
         for (const plugin of plugins) plugin.versions.sort((a, b) => String(b.versionCreatedAt || '').localeCompare(String(a.versionCreatedAt || '')));
-        studioApiStatus('Plugin definitions are private to this account. Studio message inference is not enabled.');
+        studioApiStatus('Plugin definitions are private to this account. Use the development conversation with its selected local model.');
         const toolbar = studioNode('div', 'plugin-studio-toolbar');
         studioNavigation('workspace', toolbar);
         toolbar.appendChild(studioButton('Create New Plugin', 'primary', createNewPluginConversation));
@@ -899,26 +907,181 @@ async function renderPluginLibrary() {
     }
 }
 
+function studioGenerationIsCurrent(generation) {
+    return isStudioGenerationVisible(generation) && activeStudioGeneration === generation && !generation.controller.signal.aborted;
+}
+
+function isStudioGenerationVisible(generation) {
+    return generation.epoch === sessionEpoch && chatStore.chats[generation.chatId] === generation.chat &&
+        chatStore.activeChatId === generation.chatId && generation.chat.conversationKind === 'plugin-studio';
+}
+
+function appendStudioMessage(role, content, execution = null, responseStatus = null) {
+    const item = document.createElement('article');
+    item.className = `plugin-studio-message ${role === 'assistant' ? 'assistant' : 'user'}`;
+    const label = document.createElement('strong');
+    const identity = execution && [execution.provider, execution.model].filter(value => typeof value === 'string' && value).join(' / ');
+    label.textContent = role === 'user' ? 'You' : identity ? `Development assistant · ${identity}` : 'Development assistant';
+    const body = document.createElement('div');
+    body.className = 'plugin-studio-message-content';
+    body.textContent = content || '';
+    item.append(label, body);
+    if (responseStatus && responseStatus !== 'completed') {
+        const status = document.createElement('small');
+        status.className = 'plugin-studio-message-status';
+        status.textContent = `Response status: ${responseStatus}.`;
+        item.appendChild(status);
+    }
+    pluginStudioMessages.appendChild(item);
+    return { item, body };
+}
+
+function renderStudioHistory(chatId, force = false) {
+    const data = chatStore.chats[chatId];
+    if (!data || data.conversationKind !== 'plugin-studio') return;
+    if (!force && activeStudioGeneration?.chatId === chatId) return;
+    if (!force && pluginStudioMessages.dataset.chatId === chatId &&
+        Number(pluginStudioMessages.dataset.renderedCount) === data.messages.length) return;
+    pluginStudioMessages.replaceChildren();
+    pluginStudioMessages.dataset.chatId = chatId;
+    pluginStudioMessages.dataset.renderedCount = String(data.messages.length);
+    for (const message of data.messages) {
+        if (!['user', 'assistant'].includes(message.role)) continue;
+        appendStudioMessage(message.role, message.displayContent ?? message.content,
+            message.role === 'assistant' ? message.telemetry : null, message.responseStatus);
+    }
+    pluginStudioMessages.scrollTop = pluginStudioMessages.scrollHeight;
+}
+
+async function refreshStudioHistory(chatId, generation) {
+    const response = await fetch(`/api/chats/${encodeURIComponent(chatId)}/messages`,
+        { credentials: 'same-origin', cache: 'no-store' });
+    if (!response.ok) throw new Error(`History HTTP ${response.status}`);
+    const snapshot = await readHistorySnapshot(response);
+    const data = chatStore.chats[chatId];
+    if (!data || generation.epoch !== sessionEpoch || data !== generation.chat) return;
+    data.messages = snapshot.messages;
+    data.serverRevision = snapshot.serverRevision;
+    if (chatStore.activeChatId === chatId) renderStudioHistory(chatId, true);
+}
+
+function abortStudioGenerationIfLeaving(chatId) {
+    if (activeStudioGeneration && activeStudioGeneration.chatId !== chatId) activeStudioGeneration.controller.abort();
+}
+
+async function sendStudioMessage(event) {
+    event?.preventDefault();
+    const chatId = chatStore.activeChatId;
+    const chatData = chatStore.chats[chatId];
+    const content = pluginStudioPrompt.value.trim();
+    if (!chatId || chatData?.conversationKind !== 'plugin-studio' || !content || activeStudioGeneration) return;
+    if (new TextEncoder().encode(content).length > 65536) {
+        pluginStudioInferenceStatus.textContent = 'Message is too large. Keep it under 64 KiB.';
+        return;
+    }
+    const generation = { chatId, chat: chatData, epoch: sessionEpoch, controller: new AbortController() };
+    activeStudioGeneration = generation;
+    const userBubble = appendStudioMessage('user', content);
+    const assistantBubble = appendStudioMessage('assistant', '');
+    assistantBubble.body.classList.add('streaming');
+    const originalPrompt = pluginStudioPrompt.value;
+    pluginStudioPrompt.value = '';
+    pluginStudioSend.disabled = true;
+    pluginStudioStop.hidden = false;
+    pluginStudioInferenceStatus.textContent = 'Checking the selected local model…';
+    pluginStudioMessages.scrollTop = pluginStudioMessages.scrollHeight;
+    let output = '';
+    try {
+        const response = await fetch('/api/plugin-studio/chat', {
+            method: 'POST', credentials: 'same-origin', cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' }, signal: generation.controller.signal,
+            body: JSON.stringify({ chatId, content, requestId: crypto.randomUUID(),
+                modelSelectionRevision: chatData.modelSelectionRevision })
+        });
+        if (!studioGenerationIsCurrent(generation)) return;
+        if (!response.ok) {
+            const result = await response.json().catch(() => ({}));
+            throw Object.assign(new Error(result.error || 'Plugin Studio inference could not be completed.'), { code: result.code || 'STUDIO_INFERENCE_FAILED' });
+        }
+        generation.accepted = true;
+        let provider = '', model = '';
+        try { provider = decodeURIComponent(response.headers.get('X-Chat-Provider') || ''); } catch {}
+        try { model = decodeURIComponent(response.headers.get('X-Chat-Model') || ''); } catch {}
+        const identity = { provider, model };
+        assistantBubble.item.querySelector('strong').textContent = `Development assistant · ${[provider, model].filter(Boolean).join(' / ')}`;
+        pluginStudioInferenceStatus.textContent = `Streaming from ${[provider, model].filter(Boolean).join(' / ') || 'the selected local model'}…`;
+        await readAssistantStream(response.body.getReader(), chunk => {
+            if (!studioGenerationIsCurrent(generation)) throw new DOMException('Studio conversation changed', 'AbortError');
+            const delta = chunk.choices?.[0]?.delta?.content;
+            if (typeof delta === 'string') output += delta;
+            assistantBubble.body.textContent = output;
+            if (chunk.responseStatus && chunk.responseStatus !== 'completed') {
+                assistantBubble.item.dataset.responseStatus = chunk.responseStatus;
+            }
+            pluginStudioMessages.scrollTop = pluginStudioMessages.scrollHeight;
+        });
+        if (!studioGenerationIsCurrent(generation)) return;
+        assistantBubble.body.classList.remove('streaming');
+        pluginStudioInferenceStatus.textContent = 'Response completed and saved in this Plugin Chat.';
+        assistantBubble.item.dataset.responseStatus = 'completed';
+        assistantBubble.item.dataset.executionModel = `${identity.provider} / ${identity.model}`;
+    } catch (error) {
+        if (generation.epoch !== sessionEpoch || chatStore.chats[chatId] !== chatData) return;
+        if (!isStudioGenerationVisible(generation)) return;
+        assistantBubble.body.classList.remove('streaming');
+        if (generation.controller.signal.aborted || error.name === 'AbortError') {
+            assistantBubble.body.textContent = output;
+            pluginStudioInferenceStatus.textContent = 'Generation stopped. Any partial response is retained in the conversation.';
+        } else {
+            assistantBubble.item.remove();
+            pluginStudioInferenceStatus.textContent = error.message || 'Plugin Studio inference failed.';
+            if (!generation.accepted && chatStore.activeChatId === chatId && !pluginStudioPrompt.value) pluginStudioPrompt.value = originalPrompt;
+        }
+    } finally {
+        if (activeStudioGeneration === generation) activeStudioGeneration = null;
+        pluginStudioSend.disabled = false;
+        pluginStudioStop.hidden = true;
+        if (generation.epoch === sessionEpoch && chatStore.chats[chatId] === chatData) {
+            try { await refreshStudioHistory(chatId, generation); }
+            catch { renderStudioHistory(chatId, true); }
+        }
+    }
+}
+
+pluginStudioComposer?.addEventListener('submit', event => { void sendStudioMessage(event); });
+pluginStudioStop?.addEventListener('click', () => {
+    if (activeStudioGeneration) {
+        pluginStudioInferenceStatus.textContent = 'Stopping generation…';
+        activeStudioGeneration.controller.abort();
+    }
+});
+
 function syncConversationView() {
     const active = chatStore.chats[chatStore.activeChatId];
+    abortStudioGenerationIfLeaving(active?.conversationKind === 'plugin-studio' && studioViewMode !== 'library' ? chatStore.activeChatId : null);
     if (active?.conversationKind === 'plugin-studio' && studioViewMode !== 'library') studioViewMode = 'conversation';
     if (studioViewMode === 'library' || studioViewMode === 'workspace' || active?.conversationKind === 'plugin-studio') {
         chat.hidden = true; pluginStudioView.hidden = false; chatFooter.hidden = true;
         if (studioViewMode === 'library') {
+            pluginStudioConversation.hidden = true;
             pluginStudioTitle.textContent = 'Plugin Studio';
             if (chatModelPickerHome && chatModelPicker && chatModelPicker.parentElement !== chatModelPickerHome) chatModelPickerHome.appendChild(chatModelPicker);
             void renderPluginLibrary();
         } else if (studioViewMode === 'workspace' && active?.conversationKind !== 'plugin-studio') {
+            pluginStudioConversation.hidden = true;
             pluginStudioTitle.textContent = 'Workspace';
             if (chatModelPickerHome && chatModelPicker && chatModelPicker.parentElement !== chatModelPickerHome) chatModelPickerHome.appendChild(chatModelPicker);
             renderStudioWorkspaceLanding();
         } else {
             pluginStudioTitle.textContent = 'Workspace';
             if (studioModelSlot && chatModelPicker && chatModelPicker.parentElement !== studioModelSlot) studioModelSlot.appendChild(chatModelPicker);
+            pluginStudioConversation.hidden = false;
+            renderStudioHistory(chatStore.activeChatId);
             void renderPluginStudioConversation(chatStore.activeChatId);
         }
     } else {
         studioViewMode = null; studioRenderSequence++;
+        pluginStudioConversation.hidden = true;
         chat.hidden = false; pluginStudioView.hidden = true; chatFooter.hidden = false;
         if (chatModelPickerHome && chatModelPicker && chatModelPicker.parentElement !== chatModelPickerHome) chatModelPickerHome.appendChild(chatModelPicker);
     }
@@ -929,7 +1092,7 @@ function renderStudioWorkspaceLanding() {
     studioNavigation('workspace', toolbar);
     toolbar.appendChild(studioButton('Create New Plugin', 'primary', createNewPluginConversation));
     pluginStudioContent.replaceChildren(toolbar, studioNode('p', '', 'Open a Plugin Chat from the sidebar or My Plugins, or create a new plugin workspace.'));
-    studioApiStatus('Workspace definitions are private. Inference and plugin execution are not enabled.');
+    studioApiStatus('Workspace definitions are private. Start a Plugin Chat to discuss plugin design with a configured local model.');
 }
 
 function openPluginLibrary() { studioViewMode = 'library'; syncConversationView(); }
@@ -1218,7 +1381,7 @@ async function sendMessage() {
     const responseChatId = chatStore.activeChatId;
     const originChat = chatStore.chats[responseChatId];
     if (originChat?.conversationKind === 'plugin-studio') {
-        studioApiStatus('Studio conversations are for plugin drafts. Chat inference is not enabled here.', true);
+        studioApiStatus('Use the Plugin Studio development composer for Studio messages.', true);
         return;
     }
     if (!originChat || originChat.lifecyclePending) return;

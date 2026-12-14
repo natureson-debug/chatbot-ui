@@ -206,7 +206,8 @@ test('Studio interface is draft-only, safely renders registry content, and block
     assert.match(app, /manifestEditor\.readOnly = immutable/);
     assert.match(app, /definitionEditor\.readOnly = immutable/);
     assert.match(app, /originChat\?\.conversationKind === 'plugin-studio'/);
-    assert.match(app, /Chat inference is not enabled here/);
+    assert.match(app, /fetch\('\/api\/plugin-studio\/chat'/);
+    assert.match(app, /Use the Plugin Studio development composer/);
     assert.match(server, /chatSelection\.conversation_kind === 'plugin-studio'/);
     assert.match(server, /PLUGIN_STUDIO_INFERENCE_DISABLED/);
     assert.match(app, /Delete plugin/);

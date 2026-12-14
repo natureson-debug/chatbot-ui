@@ -4272,3 +4272,23 @@ body.admin-page .system-log-notification button {
 .plugin-studio-navigation { display: flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
 .plugin-studio-tab[aria-current="page"] { border-color: var(--theme-accent); color: var(--theme-accent); }
 @media (max-width: 700px) { .plugin-workspace-grid { grid-template-columns: 1fr; } .plugin-workspace-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); } .plugin-studio-view { padding: .75rem; } }
+
+/* Keep workspace cards constrained beside the editor, including long user text. */
+.plugin-workspace-grid { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; grid-template-columns: minmax(0, .7fr) minmax(0, 2fr); }
+.plugin-workspace-grid > *, .plugin-workspace-list, .plugin-workspace-detail { box-sizing: border-box; min-width: 0; max-width: 100%; }
+.plugin-workspace-choice { box-sizing: border-box; width: 100%; max-width: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
+.plugin-workspace-choice > *, .plugin-library-card > * { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+.plugin-studio-conversation { display: grid; gap: .75rem; min-width: 0; max-width: 100%; margin-top: 1rem; padding: 1rem; border: 1px solid var(--theme-border); border-radius: .5rem; background: var(--theme-panel); color: var(--theme-text); }
+.plugin-studio-conversation h2 { margin: 0; font-size: 1.1rem; }
+.plugin-studio-messages { display: grid; gap: .75rem; min-width: 0; max-height: min(45dvh, 34rem); overflow: auto; }
+.plugin-studio-message { box-sizing: border-box; min-width: 0; max-width: 100%; padding: .75rem; border: 1px solid var(--theme-border); border-radius: .35rem; overflow-wrap: anywhere; }
+.plugin-studio-message > strong { display: block; margin-bottom: .35rem; color: var(--theme-accent); overflow-wrap: anywhere; }
+.plugin-studio-message-content { min-width: 0; max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.plugin-studio-message-content.streaming::after { content: '▋'; color: var(--theme-accent); animation: plugin-studio-cursor 1s steps(2, start) infinite; }
+.plugin-studio-message-status, .plugin-studio-composer-actions > span { color: var(--theme-muted); overflow-wrap: anywhere; }
+.plugin-studio-composer { display: grid; gap: .45rem; min-width: 0; }
+.plugin-studio-composer textarea { box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; resize: vertical; padding: .65rem; color: var(--theme-text); background: var(--theme-panel); border: 1px solid var(--theme-border); font: inherit; }
+.plugin-studio-composer-actions { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+.plugin-studio-composer-actions > span { flex: 1 1 14rem; min-width: 0; }
+@keyframes plugin-studio-cursor { to { visibility: hidden; } }
+@media (max-width: 700px) { .plugin-workspace-grid { grid-template-columns: minmax(0, 1fr); } .plugin-studio-conversation { padding: .75rem; } }
