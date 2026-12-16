@@ -40,12 +40,25 @@ function createAdapter({fetchImpl,secret=credential,onDiagnostics}={}){
   if(!ok)throw Error('Unsupported message content');
  }
 
- function buildChatBody(c,input){
+ function buildChatBody(c,input,structuredOutput){
   const body={model:c.model,messages:input.messages,stream:true};
   if(c.parameters.includes('temperature')){const n=input.temperature??c.modelDefaults?.temperature??0.7;if(typeof n!=='number'||!Number.isFinite(n)||n<0||n>2)throw Error('Invalid temperature');body.temperature=n;}
   if(c.parameters.includes('max_tokens')){const n=input.max_tokens??c.modelDefaults?.max_tokens??512;if(!Number.isSafeInteger(n)||n<1||n>32768)throw Error('Invalid token limit');body.max_tokens=n;}
   if(usable(c).thinking)body.chat_template_kwargs={enable_thinking:input.enable_thinking===true};
   if(c.adapter==='llama.cpp')body.stream_options={include_usage:true};
+  if(structuredOutput!==undefined){
+   const requested=structuredOutput,mode=requested?.mode;
+   if(!['llama.cpp','ollama'].includes(c.adapter)||!['json_schema','json_object'].includes(mode)||c.capabilities?.structuredOutput!==mode||
+      (mode==='json_schema'&&(!requested.schema||typeof requested.schema!=='object'||Array.isArray(requested.schema)))||
+      (mode==='json_object'&&Object.keys(requested).some(key=>key!=='mode'))||
+      (mode==='json_schema'&&Object.keys(requested).some(key=>!['mode','schema'].includes(key)))){
+    const error=Error('Native structured output is not qualified for this model');error.code='PROVIDER_STRUCTURED_OUTPUT_UNAVAILABLE';throw error;
+   }
+   let schemaBytes=0;try{schemaBytes=Buffer.byteLength(JSON.stringify(requested.schema||{}),'utf8');}catch{}
+   if(schemaBytes>65536){const error=Error('Native structured output schema is too large');error.code='PROVIDER_STRUCTURED_OUTPUT_UNAVAILABLE';throw error;}
+   if(c.adapter==='llama.cpp')body.response_format=mode==='json_schema'?{type:'json_schema',schema:requested.schema}:{type:'json_object'};
+   else body.format=mode==='json_schema'?requested.schema:'json';
+  }
   return body;
  }
 
@@ -65,11 +78,12 @@ function createAdapter({fetchImpl,secret=credential,onDiagnostics}={}){
     signal:signal&&bounded?AbortSignal.any([signal,bounded]):signal||bounded||undefined
    });
   }catch{notify({stage:'transport',errorCode:'PROVIDER_TRANSPORT_FAILED'});const error=Error('Provider transport unavailable');error.code='PROVIDER_TRANSPORT_FAILED';throw error;}
-  if(!response.ok&&!returnResponse){const status=Number.isInteger(response.status)?response.status:null;await response.body?.cancel().catch(()=>{});notify({stage:'upstream_http',httpStatus:status,errorCode:'PROVIDER_UPSTREAM_HTTP_REJECTED'});const error=Error('Provider rejected the request');error.code='PROVIDER_UPSTREAM_HTTP_REJECTED';throw error;}
+  if(!response.ok&&!returnResponse){const status=Number.isInteger(response.status)?response.status:null;await response.body?.cancel().catch(()=>{});const structured=Boolean(body&&(Object.hasOwn(body,'response_format')||Object.hasOwn(body,'format')));notify({stage:'upstream_http',httpStatus:status,errorCode:structured?'PROVIDER_STRUCTURED_OUTPUT_UNAVAILABLE':'PROVIDER_UPSTREAM_HTTP_REJECTED'});const error=Error(structured?'Provider rejected native structured output':'Provider rejected the request');error.code=structured?'PROVIDER_STRUCTURED_OUTPUT_UNAVAILABLE':'PROVIDER_UPSTREAM_HTTP_REJECTED';if(structured&&status!==null)error.httpStatus=status;throw error;}
   return response;
  }
 
- async function chat(c,input,{signal,onProgress,beforeSend,maxOutputTokens,onDiagnostics:diagnostics}={}){
+ async function chat(c,input,{signal,onProgress,beforeSend,maxOutputTokens,onDiagnostics:diagnostics,structuredOutput}={}){
+  if(structuredOutput!==undefined&&!['llama.cpp','ollama'].includes(c.adapter)){const error=Error('Native structured output is unavailable for this adapter');error.code='PROVIDER_STRUCTURED_OUTPUT_UNAVAILABLE';throw error;}
   if(!modelConfig.ready(c))throw Error('Native inference adapter is not implemented yet');
   if(['openai-responses','deepseek-chat'].includes(c.adapter)){
    // Revalidate even direct adapter callers; never trust client-supplied approval.
@@ -78,12 +92,12 @@ function createAdapter({fetchImpl,secret=credential,onDiagnostics}={}){
    return require(c.adapter==='deepseek-chat'?'./deepseek-chat':'./openai-responses').chat(selected,input,{fetchImpl:transport(selected),secret,signal,onDiagnostics:diagnostics||onDiagnostics,onProgress,beforeSend,maxOutputTokens});
   }
   validateMessages(c,input);
-  const body=buildChatBody(c,input);
+  const body=buildChatBody(c,input,structuredOutput);
   const timeout=c.legacy===true?null:(c.timeoutMs||120000);
   if(c.adapter==='ollama'){
    const messages=body.messages.map(m=>typeof m.content==='string'?m:{role:m.role,content:m.content.filter(p=>p.type==='text').map(p=>p.text).join('\n'),images:m.content.filter(p=>p.type==='image_url').map(p=>p.image_url.url.split(',')[1])});
    const options={};if(body.temperature!==undefined)options.temperature=body.temperature;if(body.max_tokens!==undefined)options.num_predict=body.max_tokens;
-   const response=await request(c,'',{signal,body:{model:body.model,messages,stream:true,think:false,options},timeout,native:true,onDiagnostics:diagnostics});
+   const response=await request(c,'',{signal,body:{model:body.model,messages,stream:true,think:false,options,...(body.format!==undefined?{format:body.format}:{})},timeout,native:true,onDiagnostics:diagnostics});
    return ollamaStream.toSse(response,()=>contextTelemetry.observe(c,{fetchImpl:transport(c),secret,signal}),()=>reportFailure(diagnostics,'streaming',undefined,'PROVIDER_STREAM_FAILED'));
   }
   const response=await request(c,'chat/completions',{signal,body,returnResponse:c.legacy===true,timeout,onDiagnostics:diagnostics});

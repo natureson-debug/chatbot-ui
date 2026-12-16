@@ -295,6 +295,11 @@
    input('Enabled',m.enabled,'checkbox',v=>m.enabled=v);
    input('Administrator-approved chat model',m.chat,'checkbox',v=>m.chat=v);
    for(const capability of ['thinking','vision','tools'])input('Supports '+capability,m.capabilities?.[capability]??document.getElementById('providerCap'+capability[0].toUpperCase()+capability.slice(1)).checked,'checkbox',v=>{m.capabilities={...(m.capabilities||{}),[capability]:v};});
+   if(['llama.cpp','llama.cpp-openai','ollama'].includes(document.getElementById('providerType').value)){
+    const label=document.createElement('label');label.textContent='Qualified native structured output (verify this backend/model first)';
+    const field=document.createElement('select');for(const [value,text] of [['','Unverified'],['unsupported','Unsupported'],['json_schema','JSON Schema'],['json_object','JSON object']]){const option=document.createElement('option');option.value=value;option.textContent=text;field.appendChild(option);}
+    field.value=m.capabilities?.structuredOutput||'';field.addEventListener('change',()=>{m.capabilities={...(m.capabilities||{})};if(field.value)m.capabilities.structuredOutput=field.value;else delete m.capabilities.structuredOutput;});label.appendChild(field);row.appendChild(label);
+   }
    for(const parameter of ['temperature','max_tokens']){
     input('Supports '+parameter,m.parameters.includes(parameter),'checkbox',v=>{m.parameters=v?[...new Set([...m.parameters,parameter])]:m.parameters.filter(p=>p!==parameter);if(!v)delete m.defaults[parameter];renderModels();});
     const field=input(parameter+' default (optional)',m.defaults[parameter]??'','number',v=>{if(v==='')delete m.defaults[parameter];else m.defaults[parameter]=Number(v);});field.disabled=!m.parameters.includes(parameter);field.step=parameter==='temperature'?'0.1':'1';

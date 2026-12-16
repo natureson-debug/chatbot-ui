@@ -80,6 +80,17 @@ function versionInput(manifest, definition, expectedPluginId) {
     };
 }
 
+function validateVersionProposal({ manifest, definition, expectedPluginId }) {
+    const validated = versionInput(manifest, definition, expectedPluginId);
+    if (validated.runtimeKind !== 'declarative') throw codeError('PLUGIN_RUNTIME_NOT_SUPPORTED');
+    const parsedManifest = JSON.parse(validated.manifestJson);
+    const parsedDefinition = JSON.parse(validated.definitionJson);
+    const validation = require('./declarative-plugin-runtime').validateDefinition({ definition: parsedDefinition,
+        inputSchema: parsedManifest.inputSchema, outputSchema: parsedManifest.outputSchema });
+    return { manifest: parsedManifest, definition: parsedDefinition, manifestHash: validated.manifestHash,
+        definitionHash: validated.definitionHash, validation };
+}
+
 function transaction(db, callback) {
     const nested = db.isTransaction;
     db.exec(nested ? 'SAVEPOINT plugin_registry' : 'BEGIN IMMEDIATE');
@@ -146,6 +157,43 @@ function updateDraftVersion({ db, ownerId, pluginId: rawId, manifest, definition
         db.prepare('UPDATE chatbot_plugins SET modified_at=? WHERE plugin_id=? AND owner_id=?').run(now, id, ownerId);
         return { pluginId: id, version: version.version, runtimeKind: version.runtimeKind,
             manifestHash: version.manifestHash, definitionHash: version.definitionHash, lifecycleState: 'Draft', modifiedAt: now };
+    });
+}
+
+function applyGeneratedProposal({ db, ownerId, developmentChatId, pluginId: rawId, allocatedPluginId, version, expectedHashes, manifest, definition }) {
+    return transaction(db, () => {
+        const chat = db.prepare('SELECT id FROM chats WHERE id=? AND user_id=? AND conversation_kind=?')
+            .get(developmentChatId, ownerId, 'plugin-studio');
+        if (!chat) throw codeError('PLUGIN_STUDIO_CONVERSATION_REQUIRED');
+        if (!rawId) {
+            const id = pluginId(allocatedPluginId);
+            if (manifest.pluginId !== id || manifest.version !== version) throw codeError('PLUGIN_INVALID_MANIFEST');
+            const validated = validateVersionProposal({ manifest, definition, expectedPluginId: id });
+            const plugin = createPlugin({ db, ownerId, name: validated.manifest.name,
+                description: validated.manifest.description, developmentChatId, id });
+            const created = createVersion({ db, ownerId, pluginId: id,
+                manifest: validated.manifest, definition: validated.definition });
+            return { ...created, pluginId: plugin.pluginId, created: true };
+        }
+        const id = pluginId(rawId);
+        if (!expectedHashes || typeof expectedHashes.manifestHash !== 'string' || typeof expectedHashes.definitionHash !== 'string') {
+            throw codeError('PLUGIN_PROPOSAL_STALE');
+        }
+        const row = db.prepare(`SELECT v.lifecycle_state,v.manifest_hash,v.definition_hash,p.development_chat_id
+            FROM chatbot_plugin_versions v JOIN chatbot_plugins p ON p.plugin_id=v.plugin_id
+            WHERE v.plugin_id=? AND v.version=? AND p.owner_id=? AND p.deleted_at IS NULL`)
+            .get(id, version, ownerId);
+        if (!row || row.development_chat_id !== developmentChatId || row.lifecycle_state !== 'Draft' ||
+            row.manifest_hash !== expectedHashes.manifestHash || row.definition_hash !== expectedHashes.definitionHash) {
+            throw codeError('PLUGIN_PROPOSAL_STALE');
+        }
+        const validated = validateVersionProposal({ manifest, definition, expectedPluginId: id });
+        if (validated.manifest.version !== version) throw codeError('PLUGIN_INVALID_MANIFEST');
+        const updated = updateDraftVersion({ db, ownerId, pluginId: id,
+            manifest: validated.manifest, definition: validated.definition });
+        db.prepare('UPDATE chatbot_plugins SET name=?,description=?,modified_at=? WHERE plugin_id=? AND owner_id=?')
+            .run(validated.manifest.name, validated.manifest.description, new Date().toISOString(), id, ownerId);
+        return { ...updated, created: false };
     });
 }
 
@@ -279,5 +327,5 @@ function deletePlugin({ db, ownerId, pluginId: rawId, now = new Date().toISOStri
     });
 }
 
-module.exports = { RUNTIMES, STATES, canonical, createPlugin, createVersion, updateDraftVersion,
+module.exports = { RUNTIMES, STATES, canonical, createPlugin, createVersion, updateDraftVersion, validateVersionProposal, applyGeneratedProposal,
     transitionVersion, executeRegisteredVersion, listPlugins, getPlugin, getPluginVersion, deletePlugin };

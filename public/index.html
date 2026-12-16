@@ -162,12 +162,26 @@
             <div id="pluginStudioContent" class="plugin-studio-content"></div>
             <section id="pluginStudioConversation" class="plugin-studio-conversation" aria-label="Plugin development conversation" hidden>
                 <h2>Development conversation</h2>
+                <section id="pluginStudioProposalReview" class="plugin-studio-proposal" aria-label="Generated plugin proposal" hidden>
+                    <h3 id="pluginStudioProposalTitle">Generated proposal</h3>
+                    <p id="pluginStudioProposalDescription"></p>
+                    <p id="pluginStudioProposalProvenance" class="plugin-studio-proposal-provenance"></p>
+                    <p id="pluginStudioProposalValidation" role="status"></p>
+                    <details><summary>Manifest preview</summary><pre id="pluginStudioProposalManifest"></pre></details>
+                    <details><summary>Declarative definition preview</summary><pre id="pluginStudioProposalDefinition"></pre></details>
+                    <div class="plugin-studio-composer-actions">
+                        <button id="pluginStudioProposalApply" type="button">Apply to Draft</button>
+                        <button id="pluginStudioProposalDiscard" type="button">Discard Proposal</button>
+                    </div>
+                </section>
                 <div id="pluginStudioMessages" class="plugin-studio-messages" aria-live="polite"></div>
                 <form id="pluginStudioComposer" class="plugin-studio-composer">
                     <label for="pluginStudioPrompt">Message the local development model</label>
                     <textarea id="pluginStudioPrompt" rows="3" maxlength="65536" placeholder="Describe the plugin behavior or ask a design question"></textarea>
                     <div class="plugin-studio-composer-actions">
                         <span id="pluginStudioInferenceStatus" role="status" aria-live="polite">Messages use this conversation’s selected local model.</span>
+                        <button id="pluginStudioGenerate" type="button">Generate Plugin Proposal</button>
+                        <button id="pluginStudioGenerateCancel" type="button" hidden>Cancel Generation</button>
                         <button id="pluginStudioSend" type="submit">Send</button>
                         <button id="pluginStudioStop" type="button" hidden>Stop</button>
                     </div>

@@ -226,6 +226,19 @@ const server = http.createServer(
         });
         if (await studioInference(req, res)) return;
     }
+    if (req.url.split('?')[0] === '/api/plugin-studio/generate' ||
+        /^\/api\/plugin-studio\/proposals\/[a-f0-9-]{36}\/(?:apply|discard)$/i.test(req.url.split('?')[0])) {
+        const studioGeneration = require('./core/plugin-studio-generation').createRoute({
+            db, connections, providers,
+            authenticate: request => getAuthenticatedUser(request),
+            revalidate: (request, original) => getAuthenticatedUser(request)?.id === original.id,
+            getSessionIdentity: request => getSessionToken(request),
+            getLegacyProvider: config => config.defaultId === 'legacy-local' ? buildLegacyProvider() : null,
+            getGenerationSettings: userId => getUserSettings(userId),
+            specification: fs.readFileSync(path.join(__dirname, 'core', 'plugin-studio-assistant-spec.md'), 'utf8')
+        });
+        if (await studioGeneration(req, res)) return;
+    }
 
     // Health check
     if (req.method === "GET" && req.url === "/health") {

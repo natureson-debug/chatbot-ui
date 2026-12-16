@@ -4290,5 +4290,11 @@ body.admin-page .system-log-notification button {
 .plugin-studio-composer textarea { box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; resize: vertical; padding: .65rem; color: var(--theme-text); background: var(--theme-panel); border: 1px solid var(--theme-border); font: inherit; }
 .plugin-studio-composer-actions { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
 .plugin-studio-composer-actions > span { flex: 1 1 14rem; min-width: 0; }
+.plugin-studio-proposal { box-sizing: border-box; display: grid; gap: .5rem; min-width: 0; max-width: 100%; padding: .85rem; border: 1px solid var(--theme-accent); background: var(--theme-panel); overflow-wrap: anywhere; }
+.plugin-studio-proposal[hidden] { display: none; }
+.plugin-studio-proposal h3, .plugin-studio-proposal p { margin: 0; }
+.plugin-studio-proposal-provenance { color: var(--theme-muted); font-size: .9em; }
+.plugin-studio-proposal details, .plugin-studio-proposal pre { min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: pre-wrap; word-break: break-word; }
+.plugin-studio-proposal pre { max-height: 22rem; overflow: auto; padding: .65rem; color: var(--theme-text); background: var(--theme-background); border: 1px solid var(--theme-border); }
 @keyframes plugin-studio-cursor { to { visibility: hidden; } }
 @media (max-width: 700px) { .plugin-workspace-grid { grid-template-columns: minmax(0, 1fr); } .plugin-studio-conversation { padding: .75rem; } }

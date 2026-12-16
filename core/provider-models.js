@@ -27,7 +27,9 @@ function validateModels(models,connection){
   if(!defaults||typeof defaults!=='object'||Array.isArray(defaults)||Object.keys(defaults).some(k=>!parameters.includes(k)))throw Error('Invalid model defaults');
   if(defaults.temperature!==undefined&&(typeof defaults.temperature!=='number'||!Number.isFinite(defaults.temperature)||defaults.temperature<0||defaults.temperature>2))throw Error('Invalid model temperature');
   if(defaults.max_tokens!==undefined&&(!Number.isSafeInteger(defaults.max_tokens)||defaults.max_tokens<1||defaults.max_tokens>32768))throw Error('Invalid model token limit');
-  if(m.capabilities!==undefined&&(!m.capabilities||typeof m.capabilities!=='object'||Array.isArray(m.capabilities)||Object.entries(m.capabilities).some(([k,v])=>!['thinking','vision','tools'].includes(k)||typeof v!=='boolean')))throw Error('Invalid model capabilities');
+  if(m.capabilities!==undefined&&(!m.capabilities||typeof m.capabilities!=='object'||Array.isArray(m.capabilities)||Object.entries(m.capabilities).some(([k,v])=>
+   k==='structuredOutput'?(!['json_schema','json_object','unsupported'].includes(v)||!['llama.cpp','ollama'].includes(connection.adapter)):
+    (!['thinking','vision','tools'].includes(k)||typeof v!=='boolean'))))throw Error('Invalid model capabilities');
   return {...(m.capabilities?{capabilities:{...m.capabilities}}:{}),id:m.id,name:m.name,enabled:m.enabled,chat:m.chat,parameters:[...new Set(parameters)],defaults:{...defaults}};
  });
  if(!result.some(m=>m.id===connection.model&&m.enabled&&m.chat))throw Error('Default model must be an enabled, approved chat model');
