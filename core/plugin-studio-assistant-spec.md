@@ -22,6 +22,7 @@ The server stores exactly these top-level fields:
   "description": "What this plugin does",
   "entryPoint": "example/v1",
   "runtime": { "kind": "declarative" },
+  "interaction": "hybrid",
   "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -38,13 +39,17 @@ The server stores exactly these top-level fields:
 }
 ```
 
-`pluginId`, `version`, `manifestVersion`, and `apiVersion` are controlled by the server and are absent from the model's generated manifest fields. Names are nonempty and at most 80 characters; descriptions are at most 500 characters. `entryPoint` is 1–80 ASCII letters, digits, `.`, `_`, `/`, or `-`, begins with a letter or digit, and cannot contain `..`. Runtime is exactly `{ "kind": "declarative" }`. Permission arrays must all be empty. No network, filesystem, database, shell, tool, or executable permission can be requested.
+`pluginId`, `version`, `manifestVersion`, and `apiVersion` are controlled by the server and are absent from the model's generated manifest fields. New proposals explicitly classify interaction as `interactive`, `tool`, or `hybrid`; this classification is independent of runtime and grants no permissions. Legacy stored manifests without `interaction` remain unspecified and are never rewritten automatically. Names are nonempty and at most 80 characters; descriptions are at most 500 characters. `entryPoint` is 1–80 ASCII letters, digits, `.`, `_`, `/`, or `-`, begins with a letter or digit, and cannot contain `..`. Runtime is exactly `{ "kind": "declarative" }`. Permission arrays must all be empty. No network, filesystem, database, shell, tool, or executable permission can be requested.
 
 Schemas support `object`, `number`, `integer`, `boolean`, `string`, and bounded `array`. Objects require `additionalProperties: false`, `properties`, and `required`. Numeric schemas may have finite `minimum`/`maximum`; strings may have `maxLength` up to 4096; arrays require `items` and `maxItems` up to 128. Maximum schema depth is 8, with at most 64 object properties and 256 schema nodes. Unsafe keys `__proto__`, `prototype`, and `constructor` are forbidden.
 
 ## Declarative definition, version 1
 
-A definition is exactly `{ "definitionVersion": 1, "outputs": { ... } }`. Every required output has one expression whose inferred type matches its output schema. Expressions are JSON trees, never strings of code.
+A definition contains `definitionVersion: 1` and `outputs`; it may also contain the optional declarative `ui` metadata contract. Every required output has one expression whose inferred type matches its output schema. Expressions are JSON trees, never strings of code. The UI object has exactly `uiVersion`, `layout`, `submitMode`, `inputs`, and `outputs`; `uiVersion` is `1`, layout is `vertical` or `horizontal`, submit mode is `manual` or `on_input_change`, and each input/output list has at most 32 entries. `on_input_change` is reserved metadata: this release does not render controls or invoke plugins.
+
+Each UI input entry requires exactly `field`, `label`, and `component`, with optional `size` and, for dropdowns only, `options`. `field` must name a declared input property; bindings within the input list must be unique. Labels are nonblank strings of 1–80 characters with no angle brackets or line breaks. Optional size is `compact`, `standard`, or `wide`. Numeric and integer inputs support `number` or `slider`; a slider requires finite declared minimum and maximum with minimum less than maximum. String inputs support `text` or `dropdown`; Boolean inputs support `checkbox` or `dropdown`. Object and array inputs have no supported component. Dropdowns require 1–32 entries, each with exactly `label` and `value`; option labels obey the same label rules and values must be unique and match the declared field type, numeric range, and string length bound. Only dropdowns may define options.
+
+Each UI output entry requires exactly `field`, `label`, and `component`, with optional `size`; it cannot define `options`. `field` must name a declared output property and output bindings must be unique. Numeric and integer outputs use `metric`; other declared output types use `text`. No duplicate bindings are allowed within either list. All other properties, components, layouts, sizes, behaviors, executable content, HTML, CSS, event handlers, URLs, external resources, and host access are rejected. Tool plugins cannot include UI metadata; interactive and hybrid plugins may omit it. The metadata is covered by the existing definition integrity hash and does not grant permission or cause execution.
 
 Supported nodes and exact shapes:
 
@@ -78,15 +83,20 @@ Return exactly one JSON object:
     "description": "A concise purpose",
     "entryPoint": "example/v1",
     "runtime": { "kind": "declarative" },
+    "interaction": "hybrid",
     "inputSchema": { "type":"object", "additionalProperties":false, "properties":{}, "required":[] },
     "outputSchema": { "type":"object", "additionalProperties":false, "properties":{}, "required":[] },
     "permissions": { "network":[], "filesystem":[], "database":[] }
   },
-  "definition": { "definitionVersion":1, "outputs":{} }
+  "definition": { "definitionVersion":1, "outputs":{}, "ui": { "uiVersion":1, "layout":"vertical", "submitMode":"manual", "inputs":[], "outputs":[] } }
 }
 ```
 
-The generated `manifest` has exactly those seven fields. The server adds identity and version fields, validates both objects, and binds a short-lived proposal to the authenticated user/session, Studio conversation, model-selection revision, target plugin/Draft hashes, and provider configuration revision. The explicit generation instruction is stored as a user message in the Studio conversation. Application requires a separate explicit confirmation and a fresh server-side ownership, model, configuration, and Draft check. Draft application is atomic. A new private plugin and its initial Draft are created only when its proposal is explicitly applied. Discard, cancellation, expiry, or validation failure leaves saved Drafts unchanged.
+The optional `definition.ui` is untrusted declarative metadata covered by the existing definition integrity hash. It cannot contain executable content, expressions, HTML, CSS, event handlers, URLs, external resources, or host access. Existing manifests and definitions without these fields remain unchanged. No interaction type causes execution, authorization, activation, or UI rendering.
+
+The request selects one interaction classification. Return exactly that classification. For `tool`, omit `definition.ui`; `interactive` and `hybrid` may include it. A mismatch is rejected before UI validation, and an invalid UI contract is rejected without changing a saved Draft.
+
+The generated `manifest` has exactly the eight fields shown above. The server adds identity and version fields, validates both objects, and binds a short-lived proposal to the authenticated user/session, Studio conversation, model-selection revision, target plugin/Draft hashes, and provider configuration revision. The explicit generation instruction is stored as a user message in the Studio conversation. Application requires a separate explicit confirmation and a fresh server-side ownership, model, configuration, and Draft check. Draft application is atomic. A new private plugin and its initial Draft are created only when its proposal is explicitly applied. Discard, cancellation, expiry, or validation failure leaves saved Drafts unchanged.
 
 ## Security and permission boundary
 

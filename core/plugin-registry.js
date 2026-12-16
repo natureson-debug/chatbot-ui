@@ -52,8 +52,10 @@ function pluginId(value) {
 }
 function versionInput(manifest, definition, expectedPluginId) {
     const keys = ['manifestVersion','pluginId','version','apiVersion','name','description','entryPoint','runtime',
-        'inputSchema','outputSchema','permissions'];
-    if (!record(manifest) || Object.keys(manifest).some(key => !keys.includes(key)) || keys.some(key => !Object.hasOwn(manifest, key)) ||
+        'inputSchema','outputSchema','permissions','interaction'];
+    const requiredKeys = keys.filter(key => key !== 'interaction');
+    if (!record(manifest) || Object.keys(manifest).some(key => !keys.includes(key)) || requiredKeys.some(key => !Object.hasOwn(manifest, key)) ||
+        manifest.interaction !== undefined && !['interactive', 'tool', 'hybrid'].includes(manifest.interaction) ||
         manifest.manifestVersion !== 1 || manifest.apiVersion !== '1' ||
         manifest.pluginId !== expectedPluginId || typeof manifest.version !== 'string' ||
         !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/.test(manifest.version) ||
@@ -66,6 +68,15 @@ function versionInput(manifest, definition, expectedPluginId) {
         !Array.isArray(manifest.permissions.filesystem) || !Array.isArray(manifest.permissions.database) ||
         manifest.permissions.network.length || manifest.permissions.filesystem.length || manifest.permissions.database.length) {
         throw codeError('PLUGIN_INVALID_MANIFEST');
+    }
+    if (Object.hasOwn(definition || {}, 'ui')) {
+        try {
+            if (manifest.runtime.kind !== 'declarative') throw new Error();
+            require('./declarative-plugin-runtime').validateUiContract(definition.ui, manifest.interaction, manifest.inputSchema, manifest.outputSchema);
+        } catch (error) {
+            if (error.code === 'PLUGIN_INVALID_UI_CONTRACT') throw error;
+            throw codeError('PLUGIN_INVALID_UI_CONTRACT');
+        }
     }
     const manifestJson = boundedJson(manifest, 65536);
     const definitionJson = boundedJson(definition, 262144);
@@ -86,7 +97,7 @@ function validateVersionProposal({ manifest, definition, expectedPluginId }) {
     const parsedManifest = JSON.parse(validated.manifestJson);
     const parsedDefinition = JSON.parse(validated.definitionJson);
     const validation = require('./declarative-plugin-runtime').validateDefinition({ definition: parsedDefinition,
-        inputSchema: parsedManifest.inputSchema, outputSchema: parsedManifest.outputSchema });
+        inputSchema: parsedManifest.inputSchema, outputSchema: parsedManifest.outputSchema, interaction: parsedManifest.interaction });
     return { manifest: parsedManifest, definition: parsedDefinition, manifestHash: validated.manifestHash,
         definitionHash: validated.definitionHash, validation };
 }
@@ -216,7 +227,7 @@ function transitionVersion({ db, ownerId, pluginId: rawId, version, nextState, t
                 throw codeError('PLUGIN_DEFINITION_HASH_MISMATCH');
             }
             require('./declarative-plugin-runtime').validateDefinition({ definition,
-                inputSchema: manifest.inputSchema, outputSchema: manifest.outputSchema });
+                inputSchema: manifest.inputSchema, outputSchema: manifest.outputSchema, interaction: manifest.interaction });
         }
         if (nextState === 'Approved' && (!testEvidence || Object.keys(testEvidence).some(key =>
             !['passed','definitionHash','manifestHash','testRunId'].includes(key)) || testEvidence.passed !== true ||
@@ -273,14 +284,15 @@ function executeRegisteredVersion({ db, ownerId, pluginId: rawId, version, input
     }
     return require('./declarative-plugin-runtime').executeDefinition({ definition,
         expectedDefinitionHash: row.definition_hash, input,
-        inputSchema: manifest.inputSchema, outputSchema: manifest.outputSchema });
+        inputSchema: manifest.inputSchema, outputSchema: manifest.outputSchema, interaction: manifest.interaction });
 }
 
 function listPlugins({ db, ownerId }) {
     if (typeof ownerId !== 'string' || !ownerId.trim()) throw codeError('PLUGIN_OWNER_REQUIRED');
     return db.prepare(`SELECT p.plugin_id AS pluginId,p.name,p.description,p.visibility,p.development_chat_id AS developmentChatId,
         p.active_version AS activeVersion,p.created_at AS createdAt,p.modified_at AS modifiedAt,
-        v.version,v.runtime_kind AS runtimeKind,v.manifest_hash AS manifestHash,v.definition_hash AS definitionHash,
+        v.version,v.runtime_kind AS runtimeKind,json_extract(v.manifest_json,'$.interaction') AS interaction,
+        v.manifest_hash AS manifestHash,v.definition_hash AS definitionHash,
         v.lifecycle_state AS lifecycleState,v.approved_at AS approvedAt,v.created_at AS versionCreatedAt
         FROM chatbot_plugins p LEFT JOIN chatbot_plugin_versions v ON v.plugin_id=p.plugin_id
         WHERE p.owner_id=? AND p.deleted_at IS NULL ORDER BY p.modified_at DESC,v.created_at`).all(ownerId);

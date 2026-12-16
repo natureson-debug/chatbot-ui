@@ -100,6 +100,7 @@ function createRoute({ db, authenticate, revalidate = () => true } = {}) {
                 ['PLUGIN_DELETE_BLOCKED','PLUGIN_VERSION_IMMUTABLE'].includes(error.code) ? 409 : error.code === 'PLUGIN_REQUEST_TOO_LARGE' ? 413 : 400;
             const allowed = new Set(['PLUGIN_OWNER_REQUIRED','PLUGIN_INVALID_METADATA','PLUGIN_STUDIO_CONVERSATION_REQUIRED',
                 'PLUGIN_INVALID_MANIFEST','PLUGIN_DEFINITION_TOO_LARGE','PLUGIN_VERSION_NOT_FOUND','PLUGIN_VERSION_IMMUTABLE','PLUGIN_NOT_FOUND',
+                'PLUGIN_INVALID_UI_CONTRACT',
                 'PLUGIN_INVALID_TRANSITION','PLUGIN_TEST_EVIDENCE_REQUIRED','PLUGIN_DELETE_BLOCKED','PLUGIN_REQUEST_TOO_LARGE','PLUGIN_INVALID_REQUEST']);
             const code = allowed.has(error.code) ? error.code : 'PLUGIN_INVALID_REQUEST';
             send(status, { error: code === 'PLUGIN_NOT_FOUND' ? 'Plugin not found' : 'Plugin operation could not be completed', code });

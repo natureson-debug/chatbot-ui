@@ -196,8 +196,76 @@ function validateExpression(node, inputSchema, budget, depth = 1) {
     fail('PLUGIN_UNKNOWN_OPERATION');
 }
 
-function validateDefinition(definition, inputSchema, outputSchema) {
-    if (!isRecord(definition) || !exact(definition, ['definitionVersion', 'outputs']) || definition.definitionVersion !== 1 || !isRecord(definition.outputs)) fail('PLUGIN_INVALID_DEFINITION');
+function invalidUi(propertyPath, expectedConstraint) {
+    const error = Object.assign(new Error('PLUGIN_INVALID_UI_CONTRACT'), { code: 'PLUGIN_INVALID_UI_CONTRACT',
+        validationDiagnostic: { artifactSection: 'definition.ui', propertyPath, expectedConstraint } });
+    throw error;
+}
+
+function validateUiContract(ui, interaction, inputSchema, outputSchema) {
+    if (!isRecord(ui) || !exact(ui, ['uiVersion', 'layout', 'submitMode', 'inputs', 'outputs']) || ui.uiVersion !== 1 ||
+        !['vertical', 'horizontal'].includes(ui.layout) || !['manual', 'on_input_change'].includes(ui.submitMode) ||
+        !Array.isArray(ui.inputs) || ui.inputs.length > 32 || !Array.isArray(ui.outputs) || ui.outputs.length > 32 || interaction === 'tool') {
+        invalidUi('definition.ui', 'Use uiVersion 1, a supported layout and submitMode, input/output arrays with at most 32 items each, and no extra properties; tool plugins cannot include UI.');
+    }
+    const validateItems = (items, direction, schema) => {
+        const seen = new Set();
+        const path = direction === 'input' ? 'definition.ui.inputs' : 'definition.ui.outputs';
+        for (const [index, item] of items.entries()) {
+            const itemPath = `${path}[${index}]`;
+            const allowed = direction === 'input' ? ['field', 'label', 'component', 'size', 'options'] : ['field', 'label', 'component', 'size'];
+            if (!isRecord(item)) invalidUi(itemPath, 'Each control or display must be an object.');
+            if (Object.keys(item).some(key => !allowed.includes(key))) invalidUi(itemPath, 'Only the documented field, label, component, size, and input dropdown options are allowed.');
+            if (!['field', 'label', 'component'].every(key => Object.hasOwn(item, key))) invalidUi(itemPath, 'Required properties are field, label, and component.');
+            if (typeof item.field !== 'string' || !Object.hasOwn(schema.properties, item.field) || seen.has(item.field))
+                invalidUi(`${itemPath}.field`, 'Bind to a declared field of the matching input or output schema; each binding must be unique within its list.');
+            if (typeof item.label !== 'string' || !item.label.trim() || item.label.length > 80 || /[<>\r\n]/.test(item.label))
+                invalidUi(`${itemPath}.label`, 'Use 1–80 non-empty characters without angle brackets or line breaks.');
+            if (item.size !== undefined && !['compact', 'standard', 'wide'].includes(item.size))
+                invalidUi(`${itemPath}.size`, 'Size must be compact, standard, or wide.');
+            seen.add(item.field);
+            const type = schema.properties[item.field].type;
+            if (direction === 'input') {
+                const valid = type === 'number' || type === 'integer'
+                    ? ['number', 'slider'].includes(item.component)
+                    : type === 'string' ? ['text', 'dropdown'].includes(item.component)
+                        : type === 'boolean' ? ['checkbox', 'dropdown'].includes(item.component) : false;
+                if (!valid) invalidUi(`${itemPath}.component`, 'Choose a component compatible with the declared input field type.');
+                if (item.component === 'slider' && (!Number.isFinite(schema.properties[item.field].minimum) || !Number.isFinite(schema.properties[item.field].maximum) || schema.properties[item.field].minimum >= schema.properties[item.field].maximum))
+                    invalidUi(`${itemPath}.component`, 'Slider inputs require finite declared minimum and maximum values with minimum less than maximum.');
+                if (item.component === 'dropdown') {
+                    if (!Array.isArray(item.options) || item.options.length < 1 || item.options.length > 32)
+                        invalidUi(`${itemPath}.options`, 'Dropdowns require 1–32 options; each option has a unique, type-compatible value and a safe label.');
+                    const optionValues = new Set();
+                    for (const [optionIndex, option] of item.options.entries()) {
+                        const optionPath = `${itemPath}.options[${optionIndex}]`;
+                        if (!isRecord(option) || !exact(option, ['label', 'value']) || typeof option.label !== 'string' ||
+                            !option.label.trim() || option.label.length > 80 || /[<>\r\n]/.test(option.label) || typeof option.value !== type ||
+                            (type === 'number' && !Number.isFinite(option.value)) || (type === 'integer' && !Number.isSafeInteger(option.value)) ||
+                            numeric(type) && (schema.properties[item.field].minimum !== undefined && option.value < schema.properties[item.field].minimum ||
+                                schema.properties[item.field].maximum !== undefined && option.value > schema.properties[item.field].maximum) ||
+                            type === 'string' && option.value.length > (schema.properties[item.field].maxLength ?? LIMITS.maxStringLength) ||
+                            optionValues.has(JSON.stringify(option.value)))
+                            invalidUi(optionPath, 'Option must have exactly label and value; label must be safe and 1–80 characters; value must match the field type and bounds; values must be unique.');
+                        optionValues.add(JSON.stringify(option.value));
+                    }
+                } else if (Object.hasOwn(item, 'options')) invalidUi(`${itemPath}.options`, 'Only dropdown controls may define options.');
+            } else {
+                const valid = type === 'number' || type === 'integer' ? item.component === 'metric' : item.component === 'text';
+                if (!valid) invalidUi(`${itemPath}.component`, 'Use metric for numeric outputs and text for other supported scalar outputs.');
+                if (Object.hasOwn(item, 'options')) invalidUi(`${itemPath}.options`, 'Output displays do not accept options.');
+            }
+        }
+    };
+    validateItems(ui.inputs, 'input', inputSchema);
+    validateItems(ui.outputs, 'output', outputSchema);
+}
+
+function validateDefinition(definition, inputSchema, outputSchema, interaction) {
+    if (!isRecord(definition) || !['definitionVersion', 'outputs'].every(key => Object.hasOwn(definition, key)) ||
+        Object.keys(definition).some(key => !['definitionVersion', 'outputs', 'ui'].includes(key)) ||
+        definition.definitionVersion !== 1 || !isRecord(definition.outputs)) fail('PLUGIN_INVALID_DEFINITION');
+    if (Object.hasOwn(definition, 'ui')) validateUiContract(definition.ui, interaction, inputSchema, outputSchema);
     const outputNames = Object.keys(outputSchema.properties);
     const expressionNames = Object.keys(definition.outputs);
     if (expressionNames.some(key => UNSAFE_KEYS.has(key) || !outputNames.includes(key)) ||
@@ -246,7 +314,7 @@ function evaluate(node, input, state, depth = 1) {
     return result;
 }
 
-function executeDefinition({ definition, expectedDefinitionHash, input, inputSchema, outputSchema } = {}) {
+function executeDefinition({ definition, expectedDefinitionHash, input, inputSchema, outputSchema, interaction } = {}) {
     if (!isRecord(definition) || !isRecord(input)) fail('PLUGIN_INVALID_INPUT');
     validateJsonValue(input);
     const canonicalDefinition = canonical(definition);
@@ -256,7 +324,7 @@ function executeDefinition({ definition, expectedDefinitionHash, input, inputSch
     validateSchema(inputSchema); validateSchema(outputSchema);
     if (inputSchema.type !== 'object' || outputSchema.type !== 'object') fail('PLUGIN_INVALID_SCHEMA');
     validateAgainstSchema(input, inputSchema);
-    validateDefinition(definition, inputSchema, outputSchema);
+    validateDefinition(definition, inputSchema, outputSchema, interaction);
     const output = {};
     const state = { steps: 0 };
     for (const [key, expression] of Object.entries(definition.outputs)) {
@@ -268,11 +336,11 @@ function executeDefinition({ definition, expectedDefinitionHash, input, inputSch
     return { output, steps: state.steps, definitionHash: expectedDefinitionHash };
 }
 
-function validateDeclarativeDefinition({ definition, inputSchema, outputSchema }) {
+function validateDeclarativeDefinition({ definition, inputSchema, outputSchema, interaction }) {
     const definitionJson = canonical(definition);
     if (Buffer.byteLength(definitionJson, 'utf8') > LIMITS.definitionBytes) fail('PLUGIN_DEFINITION_TOO_LARGE');
     validateSchema(inputSchema); validateSchema(outputSchema);
-    return validateDefinition(definition, inputSchema, outputSchema);
+    return validateDefinition(definition, inputSchema, outputSchema, interaction);
 }
 
-module.exports = { LIMITS, validateDefinition: validateDeclarativeDefinition, executeDefinition };
+module.exports = { LIMITS, validateDefinition: validateDeclarativeDefinition, validateUiContract, executeDefinition };

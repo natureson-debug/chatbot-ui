@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const vm = require('node:vm');
 
 const html = fs.readFileSync('public/index.html', 'utf8');
 const app = fs.readFileSync('public/app.js', 'utf8');
@@ -107,4 +108,83 @@ test('Studio restructuring introduces unique element ids and labelled tab panels
         assert.match(html, new RegExp(`aria-labelledby="pluginStage${name}Tab"`));
     }
     assert.match(html, /id="pluginImplementationManifest"[^>]*aria-labelledby="pluginImplementationManifestTab"/);
+});
+
+test('Interface click activates its panel and renders pending proposal metadata read-only', () => {
+    const tabs = ['overview', 'manifest', 'definition', 'interface'].map((name, index) => ({
+        dataset: { studioImplementationTab: name }, hidden: false, tabIndex: index ? -1 : 0,
+        attributes: { 'aria-selected': String(index === 0) },
+        setAttribute(key, value) { this.attributes[key] = value; },
+    }));
+    const panels = ['overview', 'manifest', 'definition', 'interface'].map((name, index) => ({
+        dataset: { studioImplementationPanel: name }, hidden: index !== 0,
+    }));
+    const tabContainer = { addEventListener(type, callback) { this.click = callback; } };
+    const proposalUi = { textContent: '', hidden: true };
+    const editor = { hidden: false, value: '{ unsaved draft }' };
+    const save = { hidden: false };
+    const context = {
+        document: {
+            querySelectorAll(selector) {
+                if (selector === '[data-studio-implementation-tab]') return tabs;
+                if (selector === '[data-studio-implementation-panel]') return panels;
+                return [];
+            },
+            querySelector(selector) { return selector === '[data-studio-draft-mode="ui"]' ? { hidden: false } : null; },
+        },
+        pluginStudioInterfaceTab: tabs[3], currentStudioProposal: null,
+        studioProposalPreviewModes: { ui: 'proposal' }, pluginStudioProposalUi: proposalUi,
+        pluginStudioUiEditor: editor, pluginStudioUiSave: save,
+        currentStudioDraftTarget: { lifecycleState: 'Draft' },
+    };
+    vm.createContext(context);
+    vm.runInContext(`let studioImplementationTab = 'overview';\n${functionSource('setPluginStudioImplementationTab')}\n${functionSource('refreshStudioInterfaceTab')}\n`, context);
+    const clickRegistration = app.match(/studioImplementationTabs\?\.addEventListener\('click', event => \{[\s\S]*?\}\);/);
+    assert.ok(clickRegistration, 'actual Interface click handler should exist');
+    context.studioImplementationTabs = tabContainer;
+    vm.runInContext(clickRegistration[0], context);
+    tabContainer.click({ target: { closest: () => tabs[3] } });
+    assert.equal(tabs[3].attributes['aria-selected'], 'true');
+    assert.equal(panels[3].hidden, false);
+    assert.equal(panels[0].hidden, true);
+
+    // Run the actual view refresher with the pending, unapplied Hybrid proposal.
+    context.currentStudioProposal = { manifest: { interaction: 'hybrid' }, definition: { ui: { layout: 'vertical', inputs: [{ field: 'celsius' }] } } };
+    vm.runInContext("refreshStudioInterfaceTab('hybrid', currentStudioProposal.definition.ui)", context);
+    assert.equal(tabs[3].hidden, false);
+    assert.equal(proposalUi.hidden, false);
+    assert.match(proposalUi.textContent, /celsius/);
+    assert.equal(editor.hidden, true, 'proposal metadata is previewed read-only');
+    assert.equal(editor.value, '{ unsaved draft }', 'tab changes preserve unsaved Draft text');
+
+    // A new Hybrid requirements view has no proposal preview or save action.
+    context.currentStudioProposal = null;
+    context.studioProposalPreviewModes.ui = 'draft';
+    context.currentStudioDraftTarget = null;
+    vm.runInContext("refreshStudioInterfaceTab('hybrid', null)", context);
+    assert.equal(proposalUi.hidden, true);
+    assert.equal(editor.hidden, false);
+
+    // Saved Interactive and Hybrid metadata remains available in the editable Draft view.
+    for (const interaction of ['interactive', 'hybrid']) {
+        context.currentStudioDraftTarget = { lifecycleState: 'Draft' };
+        editor.value = JSON.stringify({ interaction, outputs: [{ field: 'fahrenheit' }] });
+        vm.runInContext(`refreshStudioInterfaceTab('${interaction}', { outputs: [{ field: 'fahrenheit' }] })`, context);
+        assert.equal(tabs[3].hidden, false);
+        assert.equal(editor.hidden, false);
+        assert.match(editor.value, /fahrenheit/);
+    }
+
+    // Legacy and Tool configurations do not offer Interface, and active navigation falls back.
+    vm.runInContext("refreshStudioInterfaceTab(null, null)", context);
+    assert.equal(tabs[3].hidden, true, 'legacy plugins hide the Interface tab');
+    vm.runInContext("refreshStudioInterfaceTab('hybrid', null)", context);
+    context.setPluginStudioImplementationTab('interface');
+    const savedDraftText = editor.value;
+    vm.runInContext("refreshStudioInterfaceTab('tool', null)", context);
+    assert.equal(tabs[3].hidden, true);
+    assert.equal(panels[0].hidden, false, 'hiding the active Interface tab returns to Overview');
+    assert.equal(editor.value, savedDraftText, 'tab changes preserve the active editor contents');
+    tabContainer.click({ target: { closest: () => tabs[3] } });
+    assert.equal(panels[0].hidden, false, 'an unavailable Interface tab cannot be activated');
 });

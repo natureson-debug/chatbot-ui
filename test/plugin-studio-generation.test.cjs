@@ -15,6 +15,7 @@ function validProposal(overrides = {}) {
         runtime: { kind: 'declarative' },
         inputSchema: { type: 'object', additionalProperties: false, properties: { size: { type: 'number', minimum: 0 } }, required: ['size'] },
         outputSchema: { type: 'object', additionalProperties: false, properties: { result: { type: 'number' } }, required: ['result'] },
+        interaction: 'hybrid',
         permissions: { network: [], filesystem: [], database: [] } },
         definition: { definitionVersion: 1, outputs: { result: { op: 'input', field: 'size' } } }, ...overrides };
 }
@@ -83,7 +84,7 @@ async function invoke(f, path, body, options) {
     const res = response(); await f.route(req(path, body, options), res);
     return { ...res, body: res.output ? JSON.parse(res.output) : null };
 }
-const genBody = () => ({ chatId: 'studio-u', instruction: 'Create a capacity helper.', requestId: require('node:crypto').randomUUID(), modelSelectionRevision: 0 });
+const genBody = (interaction = 'hybrid') => ({ chatId: 'studio-u', instruction: 'Create a capacity helper.', requestId: require('node:crypto').randomUUID(), modelSelectionRevision: 0, interaction });
 
 test('generation validates a structured proposal, keeps it ephemeral, and creates a private Draft only after apply', async t => {
     const f = fixture(); t.after(f.close);
@@ -119,6 +120,112 @@ test('generation validates a structured proposal, keeps it ephemeral, and create
     const replay = await invoke(f, `/api/plugin-studio/proposals/${generated.body.proposalId}/apply`, {});
     assert.equal(replay.status, 410);
     assert.equal(f.calls.chat, 1);
+});
+
+test('actual generation forwards request-specific schemas for Interactive, Tool, and Hybrid', async t => {
+    for (const interaction of ['interactive', 'tool', 'hybrid']) {
+        const proposal = validProposal({ manifest: { ...validProposal().manifest, interaction } });
+        const f = fixture({ content: JSON.stringify(proposal) }); t.after(f.close);
+        const result = await invoke(f, '/api/plugin-studio/generate', genBody(interaction));
+        assert.equal(result.status, 200);
+        const schema = f.calls.options.structuredOutput.schema;
+        assert.deepEqual(schema.properties.manifest.properties.interaction, { const: interaction });
+        assert.equal(Object.hasOwn(schema.properties.definition.properties, 'ui'), interaction !== 'tool');
+    }
+});
+
+test('generation rejects a proposal whose interaction classification differs from the selected requirement', async t => {
+    const proposal = validProposal({ manifest: { ...validProposal().manifest, interaction: 'tool' }, definition: {
+        definitionVersion: 1, outputs: { result: { op: 'input', field: 'size' } },
+        ui: { uiVersion: 1, layout: 'vertical', submitMode: 'manual', inputs: [{ field: 'size', label: 'Size', component: 'invalid-component' }], outputs: [] }
+    } });
+    const f = fixture({ content: JSON.stringify(proposal) }); t.after(f.close);
+    const result = await invoke(f, '/api/plugin-studio/generate', genBody());
+    assert.equal(result.status, 422);
+    assert.equal(result.body.code, 'STUDIO_PROPOSAL_INTERACTION_MISMATCH');
+    assert.equal(result.body.validation.propertyPath, 'manifest.interaction');
+    assert.equal(f.calls.options.structuredOutput.schema.properties.manifest.properties.interaction.const, 'hybrid');
+    assert.equal(Object.hasOwn(f.calls.options.structuredOutput.schema.properties.definition.properties, 'ui'), true);
+    assert.equal(f.calls.chat, 1);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM chatbot_plugins').get().count, 0);
+});
+
+test('generation carries validated optional declarative UI metadata into the unapplied proposal', async t => {
+    const proposal = validProposal({ definition: { definitionVersion: 1,
+        outputs: { result: { op: 'input', field: 'size' } },
+        ui: { uiVersion: 1, layout: 'horizontal', submitMode: 'manual',
+            inputs: [{ field: 'size', label: 'Capacity', component: 'number', size: 'standard' }],
+            outputs: [{ field: 'result', label: 'Result', component: 'metric' }] } } });
+    const f = fixture({ content: JSON.stringify(proposal) }); t.after(f.close);
+    const result = await invoke(f, '/api/plugin-studio/generate', genBody());
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.definition.ui, proposal.definition.ui);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM chatbot_plugins').get().count, 0);
+});
+
+test('UI validation diagnostics report a safe path and constraint without generated content', async t => {
+    const canary = 'GENERATED-CONTENT-CANARY';
+    const proposal = validProposal({ manifest: { ...validProposal().manifest, name: canary }, definition: {
+        definitionVersion: 1, outputs: { result: { op: 'input', field: 'size' } },
+        ui: { uiVersion: 1, layout: 'vertical', submitMode: 'manual',
+            inputs: [{ field: 'size', label: 'Size', component: 'checkbox' }], outputs: [{ field: 'result', label: 'Result', component: 'metric' }] }
+    } });
+    const diagnostics = [], f = fixture({ content: JSON.stringify(proposal), onDiagnostic: item => diagnostics.push(item) }); t.after(f.close);
+    const body = genBody();
+    const result = await invoke(f, '/api/plugin-studio/generate', body);
+    assert.equal(result.status, 422);
+    assert.equal(result.body.code, 'STUDIO_PLUGIN_INVALID_UI_CONTRACT');
+    assert.match(result.body.error, /definition\.ui\.inputs\[0\]\.component/);
+    assert.deepEqual(result.body.validation, { errorCode: 'STUDIO_PLUGIN_INVALID_UI_CONTRACT', artifactSection: 'definition.ui',
+        propertyPath: 'definition.ui.inputs[0].component',
+        expectedConstraint: 'Choose a component compatible with the declared input field type.' });
+    assert.equal(diagnostics.length, 1);
+    assert.equal(diagnostics[0].requestId, body.requestId);
+    assert.equal(diagnostics[0].failureClassification, 'ui_contract_invalid');
+    assert.equal(diagnostics[0].providerId, 'local-ollama');
+    assert.equal(diagnostics[0].validation.propertyPath, 'definition.ui.inputs[0].component');
+    assert.equal(JSON.stringify(diagnostics).includes(canary), false);
+    assert.equal(JSON.stringify(result.body).includes(canary), false);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM chatbot_plugins').get().count, 0);
+});
+
+test('default UI validation log contains request provenance and sanitized path only', async t => {
+    const canary = 'PRIVATE-GENERATED-NAME';
+    const proposal = validProposal({ manifest: { ...validProposal().manifest, name: canary }, definition: {
+        definitionVersion: 1, outputs: { result: { op: 'input', field: 'size' } },
+        ui: { uiVersion: 1, layout: 'vertical', submitMode: 'manual',
+            inputs: [{ field: 'size', label: 'Size', component: 'checkbox' }], outputs: [{ field: 'result', label: 'Result', component: 'metric' }] }
+    } });
+    const f = fixture({ content: JSON.stringify(proposal), useDefaultLogger: true }); t.after(f.close);
+    const logs = [], originalWarn = console.warn; console.warn = (...args) => logs.push(args);
+    try { await invoke(f, '/api/plugin-studio/generate', genBody()); }
+    finally { console.warn = originalWarn; }
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0][0], 'PLUGIN_STUDIO_GENERATION_FAILED');
+    const diagnostic = JSON.parse(logs[0][1]);
+    assert.equal(diagnostic.errorCode, 'STUDIO_PLUGIN_INVALID_UI_CONTRACT');
+    assert.equal(diagnostic.validation.propertyPath, 'definition.ui.inputs[0].component');
+    assert.equal(diagnostic.providerId, 'local-ollama');
+    assert.equal(diagnostic.structuredOutputMode, 'json_schema');
+    assert.equal(JSON.stringify(logs).includes(canary), false);
+});
+
+test('UI validation rejection preserves an existing saved Draft byte-for-byte', async t => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    const f = fixture({ content: JSON.stringify(validProposal({ definition: { definitionVersion: 1,
+        outputs: { result: { op: 'input', field: 'size' } },
+        ui: { uiVersion: 1, layout: 'vertical', submitMode: 'manual',
+            inputs: [{ field: 'size', label: 'Size', component: 'checkbox' }], outputs: [{ field: 'result', label: 'Result', component: 'metric' }] }
+    } })) }); t.after(f.close);
+    const plugin = registry.createPlugin({ db: f.db, ownerId: 'u', name: 'Saved', developmentChatId: 'studio-u', id });
+    const saved = validProposal();
+    registry.createVersion({ db: f.db, ownerId: 'u', pluginId: id,
+        manifest: { manifestVersion: 1, pluginId: id, version: '1.0.0', apiVersion: '1', ...saved.manifest }, definition: saved.definition });
+    const before = f.db.prepare('SELECT manifest_hash,definition_hash FROM chatbot_plugin_versions WHERE plugin_id=?').get(plugin.pluginId);
+    const body = { ...genBody(), targetPluginId: id, targetVersion: '1.0.0' };
+    const result = await invoke(f, '/api/plugin-studio/generate', body);
+    assert.equal(result.body.code, 'STUDIO_PLUGIN_INVALID_UI_CONTRACT');
+    assert.deepEqual(f.db.prepare('SELECT manifest_hash,definition_hash FROM chatbot_plugin_versions WHERE plugin_id=?').get(plugin.pluginId), before);
 });
 
 test('existing Draft proposal applies atomically and stale Draft content is preserved', async t => {

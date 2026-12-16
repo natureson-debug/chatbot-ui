@@ -195,8 +195,12 @@
                         <button id="pluginImplementationOverviewTab" type="button" role="tab" aria-controls="pluginImplementationOverview" aria-selected="true" data-studio-implementation-tab="overview">Overview</button>
                         <button id="pluginImplementationManifestTab" type="button" role="tab" aria-controls="pluginImplementationManifest" aria-selected="false" tabindex="-1" data-studio-implementation-tab="manifest">Manifest</button>
                         <button id="pluginImplementationDefinitionTab" type="button" role="tab" aria-controls="pluginImplementationDefinition" aria-selected="false" tabindex="-1" data-studio-implementation-tab="definition">Definition</button>
+                        <button id="pluginImplementationInterfaceTab" type="button" role="tab" aria-controls="pluginImplementationInterface" aria-selected="false" tabindex="-1" data-studio-implementation-tab="interface" hidden>Interface</button>
                     </nav>
                     <section id="pluginImplementationOverview" class="plugin-studio-implementation-panel" role="tabpanel" aria-labelledby="pluginImplementationOverviewTab" data-studio-implementation-panel="overview">
+                        <label for="pluginStudioGenerationInteraction">Interaction design for this proposal</label>
+                        <select id="pluginStudioGenerationInteraction"><option value="hybrid">Hybrid — user interface and future tool use</option><option value="interactive">Interactive — user interface</option><option value="tool">Tool — structured tool interaction</option></select>
+                        <p>Interaction describes intended use. It does not grant permissions or enable execution. Changing proposal requirements does not edit the saved Draft.</p>
                         <label for="pluginStudioGenerationInstruction">Generation requirements</label>
                         <textarea id="pluginStudioGenerationInstruction" rows="5" maxlength="32768" placeholder="Optional extra requirements. By default, generation uses the requirements recorded in the Design conversation."></textarea>
                         <div class="plugin-studio-composer-actions">
@@ -207,6 +211,7 @@
                         <section id="pluginStudioProposalReview" class="plugin-studio-proposal" aria-label="Generated plugin proposal" hidden>
                             <h3 id="pluginStudioProposalTitle">Generated proposal</h3>
                             <p id="pluginStudioProposalDescription"></p>
+                            <p id="pluginStudioProposalInteraction" class="plugin-studio-proposal-provenance"></p>
                             <p id="pluginStudioProposalProvenance" class="plugin-studio-proposal-provenance"></p>
                             <p id="pluginStudioProposalValidation" role="status"></p>
                             <div class="plugin-studio-composer-actions">
@@ -215,6 +220,16 @@
                             </div>
                         </section>
                         <div id="pluginStudioImplementationContent" class="plugin-studio-implementation-content"></div>
+                    </section>
+                    <section id="pluginImplementationInterface" class="plugin-studio-implementation-panel" role="tabpanel" aria-labelledby="pluginImplementationInterfaceTab" data-studio-implementation-panel="interface" hidden>
+                        <h3>Declarative interface metadata</h3>
+                        <p>This metadata is stored with the version and hash protected. It is not rendered or executable in this milestone.</p>
+                        <pre id="pluginStudioProposalUi" class="plugin-studio-proposal-preview" hidden></pre>
+                        <button type="button" data-studio-draft-mode="ui" hidden>Preview generated interface</button>
+                        <label class="plugin-json-label" for="pluginStudioUiEditor">Interface JSON</label>
+                        <textarea id="pluginStudioUiEditor" class="plugin-json-editor" rows="16" spellcheck="false" aria-describedby="pluginStudioUiStatus"></textarea>
+                        <p id="pluginStudioUiStatus" class="plugin-editor-status" role="status" aria-live="polite"></p>
+                        <button id="pluginStudioUiSave" type="button" hidden>Save Interface to Draft</button>
                     </section>
                     <section id="pluginImplementationManifest" class="plugin-studio-implementation-panel" role="tabpanel" aria-labelledby="pluginImplementationManifestTab" data-studio-implementation-panel="manifest" hidden>
                         <h3>Manifest</h3>

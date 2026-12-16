@@ -34,10 +34,17 @@ const pluginStudioGenerateCancel = document.getElementById('pluginStudioGenerate
 const pluginStudioProposalReview = document.getElementById('pluginStudioProposalReview');
 const pluginStudioProposalTitle = document.getElementById('pluginStudioProposalTitle');
 const pluginStudioProposalDescription = document.getElementById('pluginStudioProposalDescription');
+const pluginStudioProposalInteraction = document.getElementById('pluginStudioProposalInteraction');
 const pluginStudioProposalProvenance = document.getElementById('pluginStudioProposalProvenance');
 const pluginStudioProposalValidation = document.getElementById('pluginStudioProposalValidation');
 const pluginStudioProposalManifest = document.getElementById('pluginStudioProposalManifest');
 const pluginStudioProposalDefinition = document.getElementById('pluginStudioProposalDefinition');
+const pluginStudioProposalUi = document.getElementById('pluginStudioProposalUi');
+const pluginStudioUiEditor = document.getElementById('pluginStudioUiEditor');
+const pluginStudioUiStatus = document.getElementById('pluginStudioUiStatus');
+const pluginStudioUiSave = document.getElementById('pluginStudioUiSave');
+const pluginStudioInterfaceTab = document.getElementById('pluginImplementationInterfaceTab');
+const pluginStudioGenerationInteraction = document.getElementById('pluginStudioGenerationInteraction');
 const pluginStudioProposalApply = document.getElementById('pluginStudioProposalApply');
 const pluginStudioProposalDiscard = document.getElementById('pluginStudioProposalDiscard');
 const studioModelSlot = document.getElementById('studioModelSlot');
@@ -55,7 +62,7 @@ const selectedStudioPlugins = new Map();
 const previousStudioGenerationInstructions = new Map();
 const studioComposerDrafts = new Map();
 const studioProposalsByWorkspace = new Map();
-const studioProposalPreviewModes = { manifest: 'proposal', definition: 'proposal' };
+const studioProposalPreviewModes = { manifest: 'proposal', definition: 'proposal', ui: 'proposal' };
 let activeStudioGeneration = null;
 let activeStudioProposalGeneration = null;
 let currentStudioDraftTarget = null;
@@ -731,7 +738,10 @@ function setPluginStudioStage(stage, { focus = false } = {}) {
 }
 
 function setPluginStudioImplementationTab(tab, { focus = false } = {}) {
-    if (!['overview', 'manifest', 'definition'].includes(tab)) return;
+    if (!['overview', 'manifest', 'definition', 'interface'].includes(tab)) return;
+    const requestedTab = [...document.querySelectorAll('[data-studio-implementation-tab]')]
+        .find(button => button.dataset.studioImplementationTab === tab);
+    if (!requestedTab || requestedTab.hidden) return;
     studioImplementationTab = tab;
     for (const button of document.querySelectorAll('[data-studio-implementation-tab]')) {
         const selected = button.dataset.studioImplementationTab === tab;
@@ -799,10 +809,17 @@ function renderPluginCreateForm(chatId, parent, retryPluginId = null, defaults =
     const descriptionLabel = studioNode('label', '', 'Description');
     const description = studioNode('textarea'); description.rows = 2; description.maxLength = 500;
     description.value = defaults.description || '';
+    const interactionLabel = studioNode('label', '', 'Interaction type');
+    const interaction = studioNode('select');
+    for (const [value, label] of [['hybrid', 'Hybrid'], ['interactive', 'Interactive'], ['tool', 'Tool']]) {
+        const option = studioNode('option', '', label); option.value = value; interaction.appendChild(option);
+    }
+    interaction.value = defaults.interaction || 'hybrid';
+    interactionLabel.appendChild(interaction);
     const submit = studioNode('button', '', retryPluginId ? 'Create initial Draft' : 'Create plugin and Draft'); submit.type = 'submit';
     const localStatus = studioNode('p', 'plugin-editor-status'); localStatus.setAttribute('role', 'status');
     nameLabel.appendChild(name); descriptionLabel.appendChild(description);
-    form.append(title, nameLabel, descriptionLabel, submit, localStatus);
+    form.append(title, nameLabel, descriptionLabel, interactionLabel, submit, localStatus);
     form.addEventListener('submit', async event => {
         event.preventDefault();
         const cleanName = name.value.trim(), cleanDescription = description.value.trim();
@@ -818,6 +835,7 @@ function renderPluginCreateForm(chatId, parent, retryPluginId = null, defaults =
             }
             const manifest = { manifestVersion: 1, pluginId, version: '1.0.0', apiVersion: '1',
                 name: cleanName, description: cleanDescription, entryPoint: 'plugin/v1', runtime: { kind: 'declarative' },
+                interaction: interaction.value,
                 inputSchema: { type: 'object', additionalProperties: false, properties: {}, required: [] },
                 outputSchema: { type: 'object', additionalProperties: false, properties: {}, required: [] },
                 permissions: { network: [], filesystem: [], database: [] } };
@@ -861,6 +879,56 @@ function renderPluginVersionEditor(chatId, plugin, overview, manifestParent, def
     definitionEditor.value = JSON.stringify(versionInfo.definition, null, 2); definitionEditor.readOnly = immutable;
     manifestLabel.appendChild(manifestEditor); definitionLabel.appendChild(definitionEditor);
     overview.append(metadata);
+    const interactionLabel = studioNode('label', 'plugin-interaction-label', 'Interaction type');
+    const interactionSelect = studioNode('select', 'plugin-interaction-select');
+    const legacy = studioNode('option', '', 'Legacy / unspecified'); legacy.value = ''; interactionSelect.appendChild(legacy);
+    for (const [value, label] of [['interactive', 'Interactive'], ['tool', 'Tool'], ['hybrid', 'Hybrid']]) {
+        const option = studioNode('option', '', label); option.value = value; interactionSelect.appendChild(option);
+    }
+    interactionSelect.value = versionInfo.manifest.interaction || '';
+    interactionSelect.disabled = immutable;
+    const interactionStatus = studioNode('p', 'plugin-editor-status', versionInfo.manifest.interaction
+        ? `Classification: ${versionInfo.manifest.interaction}. This describes intended interaction only; it grants no permissions.`
+        : 'Legacy / unspecified. Existing classification is preserved until you choose and save one.');
+    interactionSelect.addEventListener('change', () => {
+        try {
+            const manifest = JSON.parse(manifestEditor.value);
+            if (interactionSelect.value) manifest.interaction = interactionSelect.value;
+            else delete manifest.interaction;
+            manifestEditor.value = JSON.stringify(manifest, null, 2);
+            interactionStatus.textContent = `Unsaved classification: ${interactionSelect.value || 'Legacy / unspecified'}. Use Save Draft to persist it.`;
+            refreshStudioInterfaceTab(interactionSelect.value, versionInfo.definition?.ui);
+        } catch { interactionStatus.textContent = 'Manifest JSON is invalid; correct it before changing the classification.'; }
+    });
+    interactionLabel.appendChild(interactionSelect);
+    overview.append(interactionLabel, interactionStatus);
+    pluginStudioUiEditor.value = versionInfo.definition?.ui ? JSON.stringify(versionInfo.definition.ui, null, 2) : '';
+    pluginStudioUiEditor.readOnly = immutable;
+    pluginStudioUiSave.hidden = immutable;
+    pluginStudioUiStatus.textContent = immutable ? 'Immutable versions are read-only.' : 'Optional. Leave blank to keep this version without custom interface metadata.';
+    refreshStudioInterfaceTab(versionInfo.manifest.interaction, versionInfo.definition?.ui);
+    pluginStudioUiSave.onclick = async () => {
+        if (immutable) return;
+        let manifest, definition;
+        try { manifest = JSON.parse(manifestEditor.value); } catch { pluginStudioUiStatus.textContent = 'Manifest JSON is invalid.'; return; }
+        try { definition = JSON.parse(definitionEditor.value); } catch { pluginStudioUiStatus.textContent = 'Declarative definition JSON is invalid.'; return; }
+        try {
+            const uiText = pluginStudioUiEditor.value.trim();
+            if (uiText) definition.ui = JSON.parse(uiText); else delete definition.ui;
+        } catch { pluginStudioUiStatus.textContent = 'Interface JSON is invalid.'; return; }
+        pluginStudioUiSave.disabled = true; pluginStudioUiStatus.textContent = 'Validating and saving interface metadata…';
+        try {
+            await pluginApi(`/api/plugin-studio/plugins/${encodeURIComponent(plugin.pluginId)}/versions/${encodeURIComponent(version)}`,
+                { method: 'PATCH', body: JSON.stringify({ manifest, definition }) });
+            if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId) return;
+            pluginStudioUiStatus.textContent = 'Interface metadata saved and validated. It is not rendered or invoked.';
+            renderedStudioWorkspaceChatId = null;
+            await renderPluginStudioConversation(chatId, plugin.pluginId, version);
+        } catch (error) {
+            pluginStudioUiStatus.textContent = `Interface metadata was not saved (${error.code || 'validation failed'}).`;
+            pluginStudioUiSave.disabled = false;
+        }
+    };
     manifestParent.replaceChildren(manifestLabel);
     definitionParent.replaceChildren(definitionLabel);
     overview.appendChild(localStatus);
@@ -891,6 +959,24 @@ function renderPluginVersionEditor(chatId, plugin, overview, manifestParent, def
     }
 }
 
+function refreshStudioInterfaceTab(interaction, ui) {
+    const proposal = currentStudioProposal;
+    const effectiveInteraction = proposal?.manifest?.interaction || interaction;
+    const proposalUi = proposal?.definition?.ui;
+    const eligible = ['interactive', 'hybrid'].includes(effectiveInteraction);
+    const previewing = !!proposal && !!proposalUi && studioProposalPreviewModes.ui === 'proposal';
+    pluginStudioInterfaceTab.hidden = !eligible;
+    if (!eligible && studioImplementationTab === 'interface') setPluginStudioImplementationTab('overview');
+    const previewButton = document.querySelector('[data-studio-draft-mode="ui"]');
+    if (previewButton) previewButton.hidden = !proposal || !proposalUi || !eligible;
+    if (pluginStudioProposalUi) {
+        pluginStudioProposalUi.textContent = proposalUi ? JSON.stringify(proposalUi, null, 2) : '';
+        pluginStudioProposalUi.hidden = !previewing;
+    }
+    if (pluginStudioUiEditor) pluginStudioUiEditor.hidden = previewing;
+    if (pluginStudioUiSave) pluginStudioUiSave.hidden = !eligible || previewing || currentStudioDraftTarget?.lifecycleState !== 'Draft';
+}
+
 async function renderPluginStudioConversation(chatId, requestedPluginId, requestedVersion) {
     const sequence = ++studioRenderSequence;
     currentStudioDraftTarget = { chatId, loading: true };
@@ -907,7 +993,7 @@ async function renderPluginStudioConversation(chatId, requestedPluginId, request
             if (row.developmentChatId !== chatId) continue;
             if (!grouped.has(row.pluginId)) grouped.set(row.pluginId, { pluginId: row.pluginId, name: row.name,
                 description: row.description, visibility: row.visibility, developmentChatId: row.developmentChatId,
-                activeVersion: row.activeVersion, versions: [] });
+            activeVersion: row.activeVersion, interaction: row.interaction || null, versions: [] });
             if (row.version) grouped.get(row.pluginId).versions.push(row);
         }
         const plugins = [...grouped.values()];
@@ -916,6 +1002,7 @@ async function renderPluginStudioConversation(chatId, requestedPluginId, request
         const overview = pluginStudioImplementationContent;
         if (!plugins.length) {
             currentStudioDraftTarget = null;
+            pluginStudioGenerationInteraction.value = 'hybrid';
             pluginWorkspaceName.textContent = chatStore.chats[chatId]?.title || 'New Plugin';
             pluginWorkspaceMetadata.textContent = 'No saved plugin version yet.';
             const intro = studioNode('p', 'plugin-studio-empty-draft', 'Create a private Draft here, or discuss requirements in Design first.');
@@ -932,6 +1019,7 @@ async function renderPluginStudioConversation(chatId, requestedPluginId, request
         if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId) return;
         pluginWorkspaceName.textContent = plugin.name;
         if (!plugin.versions.length) {
+            pluginStudioGenerationInteraction.value = 'hybrid';
             currentStudioDraftTarget = { chatId, pluginId: plugin.pluginId, noDraft: true };
             pluginWorkspaceMetadata.textContent = 'Draft identity · no version saved';
             overview.appendChild(studioNode('p', 'plugin-description', plugin.description || 'No description'));
@@ -982,7 +1070,9 @@ async function renderPluginStudioConversation(chatId, requestedPluginId, request
         const versionInfo = await pluginApi(`/api/plugin-studio/plugins/${encodeURIComponent(plugin.pluginId)}/versions/${encodeURIComponent(version)}`);
         if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId) return;
         currentStudioDraftTarget = { chatId, pluginId: plugin.pluginId, version: versionInfo.version,
-            lifecycleState: versionInfo.lifecycleState };
+            lifecycleState: versionInfo.lifecycleState, interaction: versionInfo.manifest.interaction || null,
+            definition: versionInfo.definition };
+        pluginStudioGenerationInteraction.value = versionInfo.manifest.interaction || 'hybrid';
         pluginWorkspaceMetadata.textContent = `Version ${versionInfo.version} · ${versionInfo.runtimeKind} · ${versionInfo.lifecycleState}`;
         renderPluginVersionEditor(chatId, plugin, overview, pluginStudioManifestEditor, pluginStudioDefinitionEditor,
             versionInfo, version, sequence);
@@ -1032,6 +1122,7 @@ async function renderPluginLibrary() {
             const current = plugin.versions.find(version => version.version === plugin.activeVersion) || plugin.versions[0];
             card.append(studioNode('p', '', `Version: ${current?.version || 'No version'}`),
                 studioNode('p', '', `Runtime: ${current?.runtimeKind || 'Not set'}`),
+                studioNode('p', '', `Interaction: ${current?.interaction || 'Legacy / unspecified'}`),
                 studioNode('p', '', `Status: ${current?.lifecycleState || 'Draft identity'}`));
             const conversation = Object.entries(chatStore.chats).find(([id]) => id === plugin.developmentChatId);
             const navigate = studioButton(conversation ? `Open Workspace: ${conversation[1].title}` : 'Studio conversation unavailable', '', () => {
@@ -1238,7 +1329,7 @@ function clearStudioProposal({ forget = true } = {}) {
     pluginStudioProposalManifest.textContent = '';
     pluginStudioProposalDefinition.textContent = '';
     pluginStudioProposalStatus.textContent = 'No unapplied proposal. The saved Draft remains available below.';
-    for (const kind of ['manifest', 'definition']) studioProposalPreviewModes[kind] = 'draft';
+    for (const kind of ['manifest', 'definition', 'ui']) studioProposalPreviewModes[kind] = 'draft';
     updateStudioProposalViews();
 }
 
@@ -1258,11 +1349,17 @@ function updateStudioProposalViews() {
             toggle.textContent = showingProposal ? `Edit saved Draft ${kind}` : `Preview generated ${kind}`;
         }
     }
+    refreshStudioInterfaceTab(currentStudioDraftTarget?.interaction, currentStudioDraftTarget?.definition?.ui);
 }
 
 document.querySelectorAll('[data-studio-draft-mode]').forEach(button => button.addEventListener('click', () => {
     const kind = button.dataset.studioDraftMode;
-    if (!['manifest', 'definition'].includes(kind) || !currentStudioProposal) return;
+    if (!['manifest', 'definition', 'ui'].includes(kind) || !currentStudioProposal) return;
+    if (kind === 'ui') {
+        studioProposalPreviewModes.ui = studioProposalPreviewModes.ui === 'proposal' ? 'draft' : 'proposal';
+        refreshStudioInterfaceTab(currentStudioDraftTarget?.interaction, currentStudioDraftTarget?.definition?.ui);
+        return;
+    }
     studioProposalPreviewModes[kind] = studioProposalPreviewModes[kind] === 'proposal' ? 'draft' : 'proposal';
     updateStudioProposalViews();
 }));
@@ -1273,8 +1370,10 @@ function showStudioProposal(proposal) {
     studioProposalsByWorkspace.set(proposal.workspaceKey, proposal);
     studioProposalPreviewModes.manifest = 'proposal';
     studioProposalPreviewModes.definition = 'proposal';
+    studioProposalPreviewModes.ui = 'proposal';
     pluginStudioProposalTitle.textContent = proposal.manifest.name;
     pluginStudioProposalDescription.textContent = proposal.manifest.description;
+    pluginStudioProposalInteraction.textContent = `Interaction classification: ${proposal.manifest.interaction}. This does not grant permissions or enable execution.`;
     const provenance = proposal.provenance;
     pluginStudioProposalProvenance.textContent = provenance
         ? `Generated by ${provenance.providerId} / ${provenance.modelIdentity} · ${provenance.structuredOutputMode === 'json_schema' ? 'JSON Schema constrained' : 'JSON object mode'}`
@@ -1283,6 +1382,8 @@ function showStudioProposal(proposal) {
     pluginStudioProposalValidation.textContent = proposal.structuralValidation.message;
     pluginStudioProposalManifest.textContent = JSON.stringify(proposal.manifest, null, 2);
     pluginStudioProposalDefinition.textContent = JSON.stringify(proposal.definition, null, 2);
+    if (pluginStudioProposalUi) pluginStudioProposalUi.textContent = proposal.definition.ui ? JSON.stringify(proposal.definition.ui, null, 2) : '';
+    refreshStudioInterfaceTab(proposal.manifest.interaction, proposal.definition.ui);
     pluginStudioProposalStatus.textContent = 'Unapplied proposal. The saved Draft has not changed.';
     updateStudioProposalViews();
 }
@@ -1291,8 +1392,11 @@ async function generateStudioProposal() {
     const chatId = chatStore.activeChatId;
     const chatData = chatStore.chats[chatId];
     const submittedInstruction = pluginStudioGenerationInstruction.value.trim();
-    const instruction = submittedInstruction ||
+    const baseInstruction = submittedInstruction ||
         'Generate a structured plugin proposal from the requirements and decisions recorded in this Plugin Studio conversation. Preserve the intent of the current Draft when updating it. Return only a proposal supported by the available declarative runtime.';
+    const interaction = ['interactive', 'tool', 'hybrid'].includes(pluginStudioGenerationInteraction?.value)
+        ? pluginStudioGenerationInteraction.value : 'hybrid';
+    const instruction = `${baseInstruction}\n\nRequested interaction classification: ${interaction}. Treat this only as intended interaction metadata; it grants no permissions, execution rights, or activation.`;
     if (!chatId || chatData?.conversationKind !== 'plugin-studio' || activeStudioGeneration || activeStudioProposalGeneration) return;
     const target = currentStudioDraftTarget?.chatId === chatId ? currentStudioDraftTarget : null;
     if (target?.loading || target?.unavailable || target?.noDraft || target?.lifecycleState && target.lifecycleState !== 'Draft') {
@@ -1314,6 +1418,7 @@ async function generateStudioProposal() {
     try {
         const response = await pluginApi('/api/plugin-studio/generate', { method: 'POST', signal: generation.controller.signal,
         body: JSON.stringify({ chatId, instruction, requestId: crypto.randomUUID(), modelSelectionRevision: chatData.modelSelectionRevision,
+                interaction,
                 ...(target?.pluginId ? { targetPluginId: target.pluginId, targetVersion: target.version } : {}) }) });
         if (activeStudioProposalGeneration !== generation || !isStudioGenerationVisible(generation)) return;
         const currentWorkspace = currentStudioDraftTarget?.chatId === chatId ? currentStudioDraftTarget : null;

@@ -4332,3 +4332,14 @@ body.admin-page .system-log-notification button {
     .plugin-studio-stages [role="tab"], .plugin-studio-subtabs [role="tab"] { flex: 1 1 auto; padding-inline: .45rem; }
     .plugin-studio-implementation-panel .plugin-json-editor { min-height: 18rem; }
 }
+.plugin-studio-implementation-panel select,
+.plugin-studio-implementation-panel textarea.plugin-json-editor,
+.plugin-studio-form select,
+#pluginStudioGenerationInteraction {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+}
+.plugin-interaction-label { display: grid; gap: .35rem; max-width: 34rem; }
+#pluginImplementationInterface > p { margin: 0; color: var(--theme-muted, var(--theme-text)); }

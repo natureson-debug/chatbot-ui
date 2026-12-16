@@ -3,7 +3,7 @@
 const { createHash, randomUUID } = require('node:crypto');
 const registry = require('./plugin-registry');
 const { resolveProvider, displayModel, discoveryIdentity } = require('./plugin-studio-inference');
-const { PROPOSAL_OUTPUT_SCHEMA } = require('./plugin-studio-output-schema');
+const { proposalOutputSchemaFor } = require('./plugin-studio-output-schema');
 
 const MAX_BODY_BYTES = 24 * 1024;
 const MAX_INSTRUCTION_BYTES = 12000;
@@ -196,12 +196,42 @@ function generationFailureClassification(code) {
     if (code === 'STUDIO_GENERATION_TOKEN_LIMIT_REACHED') return 'generation_token_limit_reached';
     if (code === 'STUDIO_GENERATION_INCOMPLETE_RESPONSE') return 'incomplete_provider_response';
     if (code === 'STUDIO_STRUCTURED_OUTPUT_UNAVAILABLE') return 'native_structured_output_unavailable';
+    if (code === 'STUDIO_PLUGIN_INVALID_UI_CONTRACT') return 'ui_contract_invalid';
+    if (code === 'STUDIO_PROPOSAL_INTERACTION_MISMATCH') return 'interaction_classification_mismatch';
     if (code === 'STUDIO_PROPOSAL_INVALID_JSON' || code === 'STUDIO_PROPOSAL_INVALID_RESPONSE' || code === 'STUDIO_PROPOSAL_INVALID_MANIFEST') return 'malformed_proposal';
     if (code === 'STUDIO_GENERATION_CANCELLED') return 'cancelled';
     return 'generation_failed';
 }
 
-function sanitizedGenerationDiagnostic({ requestId, providerId, modelIdentity, structuredOutputMode, metrics = {}, failureClassification }) {
+const SAFE_UI_CONSTRAINTS = new Set([
+    'Use uiVersion 1, a supported layout and submitMode, input/output arrays with at most 32 items each, and no extra properties; tool plugins cannot include UI.',
+    'Each control or display must be an object.',
+    'Only the documented field, label, component, size, and input dropdown options are allowed.',
+    'Required properties are field, label, and component.',
+    'Bind to a declared field of the matching input or output schema; each binding must be unique within its list.',
+    'Use 1–80 non-empty characters without angle brackets or line breaks.',
+    'Size must be compact, standard, or wide.',
+    'Choose a component compatible with the declared input field type.',
+    'Slider inputs require finite declared minimum and maximum values with minimum less than maximum.',
+    'Dropdowns require 1–32 options; each option has a unique, type-compatible value and a safe label.',
+    'Option must have exactly label and value; label must be nonblank, 1–80 characters, and contain no angle brackets or line breaks; value must match the field type and bounds; values must be unique.',
+    'Only dropdown controls may define options.',
+    'Use metric for numeric outputs and text for other supported scalar outputs.',
+    'Output displays do not accept options.',
+    'Must match the requested interaction classification.'
+]);
+
+function sanitizedValidationDiagnostic(errorCode, detail) {
+    if (!detail || !SAFE_UI_CONSTRAINTS.has(detail.expectedConstraint)) return null;
+    const validPath = detail.propertyPath === 'manifest.interaction' ||
+        /^definition\.ui(?:\.(?:inputs|outputs)(?:\[\d+\])?(?:\.(?:field|label|component|size|options)(?:\[\d+\])?(?:\.(?:label|value))?)?)?$/.test(detail.propertyPath || '');
+    if (!validPath || !['definition.ui', 'manifest'].includes(detail.artifactSection)) return null;
+    return { errorCode, artifactSection: detail.artifactSection, propertyPath: detail.propertyPath,
+        expectedConstraint: detail.expectedConstraint };
+}
+
+function sanitizedGenerationDiagnostic({ requestId, providerId, modelIdentity, structuredOutputMode, metrics = {}, failureClassification,
+    errorCode, validationDiagnostic }) {
     return {
         requestId,
         providerId,
@@ -213,32 +243,51 @@ function sanitizedGenerationDiagnostic({ requestId, providerId, modelIdentity, s
         limits: { contentBytes: MAX_OUTPUT_BYTES, transportBytes: MAX_TRANSPORT_BYTES,
             eventBytes: MAX_EVENT_BYTES, generationTokens: MAX_GENERATION_TOKENS },
         finishReason: metrics.finishReason || null,
-        failureClassification
+        failureClassification,
+        ...(validationDiagnostic ? { validation: validationDiagnostic } : {}),
+        ...(errorCode && /^STUDIO_(?:PLUGIN_INVALID_UI_CONTRACT|PROPOSAL_INTERACTION_MISMATCH)$/.test(errorCode) ? { errorCode } : {})
     };
 }
 
 function candidateManifestFields(value) {
-    const fields = ['name','description','entryPoint','runtime','inputSchema','outputSchema','permissions'];
+    const fields = ['name','description','entryPoint','runtime','inputSchema','outputSchema','permissions','interaction'];
     if (!exactKeys(value, fields) || value.runtime?.kind !== 'declarative' || !exactKeys(value.runtime, ['kind']) ||
         !exactKeys(value.permissions, ['network','filesystem','database']) ||
         !Array.isArray(value.permissions.network) || !Array.isArray(value.permissions.filesystem) || !Array.isArray(value.permissions.database) ||
-        value.permissions.network.length || value.permissions.filesystem.length || value.permissions.database.length) {
+        value.permissions.network.length || value.permissions.filesystem.length || value.permissions.database.length ||
+        !['interactive', 'tool', 'hybrid'].includes(value.interaction)) {
         throw fault('STUDIO_PROPOSAL_INVALID_MANIFEST', 422);
     }
 }
 
-function parseAndValidateProposal(raw, pluginId, version) {
+function parseAndValidateProposal(raw, pluginId, version, requestedInteraction) {
     const parsed = parseStrictJson(raw);
     if (!exactKeys(parsed, ['manifest','definition']) || !parsed.manifest || !parsed.definition) throw fault('STUDIO_PROPOSAL_INVALID_RESPONSE');
     candidateManifestFields(parsed.manifest);
+    if (requestedInteraction && parsed.manifest.interaction !== requestedInteraction) {
+        const error = fault('STUDIO_PROPOSAL_INTERACTION_MISMATCH', 422, 'Generated interaction classification did not match the selected requirement.');
+        error.safeMessage = true;
+        error.validationDiagnostic = { artifactSection: 'manifest', propertyPath: 'manifest.interaction',
+            expectedConstraint: 'Must match the requested interaction classification.' };
+        throw error;
+    }
     const manifest = { manifestVersion: 1, pluginId, version, apiVersion: '1', ...parsed.manifest };
     try { return registry.validateVersionProposal({ manifest, definition: parsed.definition, expectedPluginId: pluginId }); }
     catch (error) {
         const known = new Set(['PLUGIN_INVALID_MANIFEST','PLUGIN_INVALID_METADATA','PLUGIN_DEFINITION_TOO_LARGE',
             'PLUGIN_INVALID_DEFINITION','PLUGIN_INVALID_SCHEMA','PLUGIN_INVALID_EXPRESSION','PLUGIN_UNKNOWN_OPERATION',
             'PLUGIN_UNSAFE_PROPERTY','PLUGIN_EXPRESSION_DEPTH_EXCEEDED','PLUGIN_EXPRESSION_TOO_COMPLEX',
-            'PLUGIN_OUTPUT_SCHEMA_INVALID','PLUGIN_RUNTIME_NOT_SUPPORTED']);
-        if (known.has(error.code)) throw fault(`STUDIO_${error.code}`, 422, 'The generated proposal did not pass structural validation.');
+            'PLUGIN_OUTPUT_SCHEMA_INVALID','PLUGIN_RUNTIME_NOT_SUPPORTED','PLUGIN_INVALID_UI_CONTRACT']);
+        if (known.has(error.code)) {
+            const wrapped = fault(`STUDIO_${error.code}`, 422,
+                error.code === 'PLUGIN_INVALID_UI_CONTRACT' ? 'Generated interface validation failed.' : 'The generated proposal did not pass structural validation.');
+            if (error.code === 'PLUGIN_INVALID_UI_CONTRACT') {
+                wrapped.validationDiagnostic = sanitizedValidationDiagnostic('STUDIO_PLUGIN_INVALID_UI_CONTRACT', error.validationDiagnostic);
+                wrapped.safeMessage = true;
+                if (wrapped.validationDiagnostic) wrapped.message = `Generated interface validation failed at ${wrapped.validationDiagnostic.propertyPath}: ${wrapped.validationDiagnostic.expectedConstraint}`;
+            }
+            throw wrapped;
+        }
         throw fault('STUDIO_PROPOSAL_INVALID_RESPONSE', 422);
     }
 }
@@ -275,10 +324,11 @@ function createRoute({ db, connections, providers, authenticate, revalidate = ()
         try {
             if (generating) {
                 const input = await readJson(req);
-                const allowedKeys = ['chatId','instruction','requestId','modelSelectionRevision','targetPluginId','targetVersion'];
+                const allowedKeys = ['chatId','instruction','requestId','modelSelectionRevision','targetPluginId','targetVersion','interaction'];
                 if (!requestShape(input, allowedKeys) || typeof input.chatId !== 'string' || input.chatId.length > 128 ||
                     typeof input.instruction !== 'string' || !input.instruction.trim() || Buffer.byteLength(input.instruction, 'utf8') > MAX_INSTRUCTION_BYTES ||
                     typeof input.requestId !== 'string' || !REQUEST_ID.test(input.requestId) ||
+                    !['interactive', 'tool', 'hybrid'].includes(input.interaction) ||
                     !Number.isSafeInteger(input.modelSelectionRevision) || input.modelSelectionRevision < 0 ||
                     ((input.targetPluginId === undefined) !== (input.targetVersion === undefined)) ||
                     input.targetPluginId !== undefined && (typeof input.targetPluginId !== 'string' || !REQUEST_ID.test(input.targetPluginId)) ||
@@ -353,16 +403,17 @@ function createRoute({ db, connections, providers, authenticate, revalidate = ()
                 const generationSettings = getGenerationSettings(user.id) || {};
                 const messages = promptFor({ spec: specification, pluginId: targetPluginId, version: targetVersion,
                     instruction: input.instruction, history, draft });
+                const structuredSchema = structuredOutputMode === 'json_schema' ? proposalOutputSchemaFor(input.interaction) : undefined;
                 const upstream = await providers.chat(resolved.provider, { messages,
                     temperature: Number.isFinite(generationSettings.temperature) ? Math.min(1, Math.max(0, generationSettings.temperature)) : 0.2,
                     max_tokens: MAX_GENERATION_TOKENS
                 }, { signal: controller.signal, structuredOutput: { mode: structuredOutputMode,
-                    ...(structuredOutputMode === 'json_schema' ? { schema: PROPOSAL_OUTPUT_SCHEMA } : {}) } });
+                    ...(structuredSchema ? { schema: structuredSchema } : {}) } });
                 const collected = await collectOutput(upstream, controller.signal, generationMetrics);
                 Object.assign(generationMetrics, collected.metrics);
                 const raw = collected.output;
                 if (!await revalidate(req, user)) throw fault('SESSION_EXPIRED', 401);
-                const validated = parseAndValidateProposal(raw, targetPluginId, targetVersion);
+                const validated = parseAndValidateProposal(raw, targetPluginId, targetVersion, input.interaction);
                 const currentChat = db.prepare(`SELECT conversation_kind,model_selection,model_selection_revision FROM chats WHERE id=? AND user_id=?`)
                     .get(input.chatId, user.id);
                 const currentSelection = currentChat?.model_selection === null ? null : currentChat && require('./chat-model-selection').pair(JSON.parse(currentChat.model_selection));
@@ -424,8 +475,10 @@ function createRoute({ db, connections, providers, authenticate, revalidate = ()
             }
             if (requestId && providerId) {
                 const metrics = error.generationMetrics || generationMetrics;
+                const validation = sanitizedValidationDiagnostic(error.code, error.validationDiagnostic);
                 const diagnostic = sanitizedGenerationDiagnostic({ requestId, providerId, modelIdentity, structuredOutputMode, metrics,
-                    failureClassification: generationFailureClassification(error.code) });
+                    failureClassification: generationFailureClassification(error.code), errorCode: validation?.errorCode,
+                    validationDiagnostic: validation });
                 try { onDiagnostic(diagnostic); } catch { /* Diagnostics must not affect request handling. */ }
             }
             if (proposal?.state === 'applying') proposal.state = error.code === 'STUDIO_PROPOSAL_STALE' || error.code === 'PLUGIN_PROPOSAL_STALE' ? 'consumed' : 'pending';
@@ -435,6 +488,7 @@ function createRoute({ db, connections, providers, authenticate, revalidate = ()
                 'STUDIO_PROVIDER_NOT_ALLOWED','STUDIO_MODEL_UNAVAILABLE','STUDIO_GENERATION_TOKEN_LIMIT_UNSUPPORTED',
                 'STUDIO_STRUCTURED_OUTPUT_UNAVAILABLE',
                 'STUDIO_PROPOSAL_INVALID_JSON','STUDIO_PROPOSAL_INVALID_RESPONSE','STUDIO_PROPOSAL_INVALID_MANIFEST',
+                'STUDIO_PROPOSAL_INTERACTION_MISMATCH',
                 'STUDIO_GENERATION_CONTENT_LIMIT_EXCEEDED','STUDIO_GENERATION_TRANSPORT_LIMIT_EXCEEDED',
                 'STUDIO_GENERATION_EVENT_LIMIT_EXCEEDED','STUDIO_GENERATION_TOKEN_LIMIT_REACHED',
                 'STUDIO_GENERATION_INCOMPLETE_RESPONSE','STUDIO_GENERATION_CANCELLED','STUDIO_GENERATION_DUPLICATE',
@@ -449,7 +503,9 @@ function createRoute({ db, connections, providers, authenticate, revalidate = ()
                 STUDIO_GENERATION_DUPLICATE: 'This generation request was already submitted.',
                 SESSION_EXPIRED: 'Your session expired. Sign in and retry.'
             };
-            send(status, { error: error.safeMessage ? error.message : messages[code] || 'The plugin proposal could not be generated or applied.', code });
+            const validation = sanitizedValidationDiagnostic(error.code, error.validationDiagnostic);
+            send(status, { error: error.safeMessage ? error.message : messages[code] || 'The plugin proposal could not be generated or applied.', code,
+                ...(validation ? { validation } : {}) });
             return true;
         } finally { res.off('close', close); controller.abort(); }
     };
