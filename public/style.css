@@ -4298,3 +4298,37 @@ body.admin-page .system-log-notification button {
 .plugin-studio-proposal pre { max-height: 22rem; overflow: auto; padding: .65rem; color: var(--theme-text); background: var(--theme-background); border: 1px solid var(--theme-border); }
 @keyframes plugin-studio-cursor { to { visibility: hidden; } }
 @media (max-width: 700px) { .plugin-workspace-grid { grid-template-columns: minmax(0, 1fr); } .plugin-studio-conversation { padding: .75rem; } }
+
+/* MP10E.2.4: full-width, stage-based Plugin Studio workspace. */
+.plugin-studio-content[hidden], .plugin-studio-conversation[hidden],
+.plugin-studio-stage[hidden], .plugin-studio-implementation-panel[hidden] { display: none !important; }
+.plugin-studio-content { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.plugin-studio-conversation { box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; margin-top: .75rem; }
+.plugin-workspace-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap; min-width: 0; }
+.plugin-workspace-header h2, .plugin-workspace-header p { margin: 0; overflow-wrap: anywhere; }
+.plugin-workspace-header p { margin-top: .3rem; color: var(--theme-muted); }
+.plugin-studio-operation { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; min-width: 0; padding: .6rem .75rem; border: 1px solid var(--theme-accent); border-radius: .3rem; color: var(--theme-text); background: var(--theme-panel); }
+.plugin-studio-operation[hidden] { display: none !important; }
+.plugin-studio-operation > span { flex: 1 1 14rem; min-width: 0; overflow-wrap: anywhere; }
+.plugin-studio-stages, .plugin-studio-subtabs { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; min-width: 0; border-bottom: 1px solid var(--theme-border); padding: 0 0 .5rem; }
+.plugin-studio-stages [role="tab"], .plugin-studio-subtabs [role="tab"] { min-height: 2.5rem; padding: .45rem .75rem; color: var(--theme-text); background: var(--theme-panel); border: 1px solid var(--theme-border); border-radius: .25rem; font: inherit; cursor: pointer; }
+.plugin-studio-stages [role="tab"][aria-selected="true"], .plugin-studio-subtabs [role="tab"][aria-selected="true"] { color: var(--theme-accent); border-color: var(--theme-accent); }
+.plugin-studio-stages [role="tab"]:focus-visible, .plugin-studio-subtabs [role="tab"]:focus-visible, .plugin-workspace-header button:focus-visible { outline: 2px solid var(--theme-accent); outline-offset: 2px; }
+.plugin-studio-stage { display: grid; gap: .85rem; width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.plugin-studio-stage > h3 { margin: 0; }
+.plugin-studio-placeholder { padding: 1rem; border: 1px dashed var(--theme-border); border-radius: .35rem; color: var(--theme-muted); }
+.plugin-studio-placeholder h3, .plugin-studio-placeholder p { margin: 0; }
+.plugin-studio-implementation-panel { display: grid; gap: .75rem; width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.plugin-studio-implementation-panel > h3 { margin: 0; }
+.plugin-studio-implementation-content { display: grid; gap: .75rem; width: 100%; min-width: 0; max-width: 100%; }
+#pluginStudioGenerationInstruction { box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; resize: vertical; padding: .65rem; color: var(--theme-text); background: var(--theme-panel); border: 1px solid var(--theme-border); font: inherit; }
+.plugin-studio-proposal-preview { box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; max-height: 60dvh; margin: 0; padding: .75rem; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; word-break: break-word; color: var(--theme-text); background: var(--theme-panel); border: 1px solid var(--theme-border); }
+.plugin-studio-proposal-preview[hidden] { display: none !important; }
+.plugin-studio-implementation-panel > div[hidden] { display: none !important; }
+.plugin-studio-implementation-panel .plugin-json-editor { min-height: 24rem; max-width: 100%; }
+@media (max-width: 640px) {
+    .plugin-studio-conversation { padding: .65rem; }
+    .plugin-studio-stages, .plugin-studio-subtabs { gap: .3rem; }
+    .plugin-studio-stages [role="tab"], .plugin-studio-subtabs [role="tab"] { flex: 1 1 auto; padding-inline: .45rem; }
+    .plugin-studio-implementation-panel .plugin-json-editor { min-height: 18rem; }
+}

@@ -8,12 +8,24 @@ const newPluginStudioButton = document.getElementById('newPluginStudio');
 const deleteChatButton = document.getElementById("deleteChat");
 const pluginStudioView = document.getElementById('pluginStudioView');
 const pluginStudioContent = document.getElementById('pluginStudioContent');
+const pluginStudioImplementationContent = document.getElementById('pluginStudioImplementationContent');
 const pluginStudioTitle = document.getElementById('pluginStudioTitle');
 const pluginStudioStatus = document.getElementById('pluginStudioStatus');
 const pluginStudioConversation = document.getElementById('pluginStudioConversation');
 const pluginStudioMessages = document.getElementById('pluginStudioMessages');
 const pluginStudioComposer = document.getElementById('pluginStudioComposer');
 const pluginStudioPrompt = document.getElementById('pluginStudioPrompt');
+const pluginStudioGenerationInstruction = document.getElementById('pluginStudioGenerationInstruction');
+const pluginStudioReuseGenerationInstruction = document.getElementById('pluginStudioReuseGenerationInstruction');
+const pluginStudioProposalStatus = document.getElementById('pluginStudioProposalStatus');
+const pluginWorkspaceName = document.getElementById('pluginWorkspaceName');
+const pluginWorkspaceMetadata = document.getElementById('pluginWorkspaceMetadata');
+const pluginStudioStages = document.getElementById('pluginStudioStages');
+const pluginStudioBackToLibrary = document.getElementById('pluginStudioBackToLibrary');
+const pluginStudioOperation = document.getElementById('pluginStudioOperation');
+const pluginStudioOperationStatus = document.getElementById('pluginStudioOperationStatus');
+const pluginStudioManifestEditor = document.getElementById('pluginStudioManifestEditor');
+const pluginStudioDefinitionEditor = document.getElementById('pluginStudioDefinitionEditor');
 const pluginStudioSend = document.getElementById('pluginStudioSend');
 const pluginStudioStop = document.getElementById('pluginStudioStop');
 const pluginStudioInferenceStatus = document.getElementById('pluginStudioInferenceStatus');
@@ -33,12 +45,23 @@ const chatModelPicker = document.querySelector('.chat-model-picker');
 const chatModelPickerHome = document.getElementById('chatModelPickerHome');
 const chatFooter = document.querySelector('footer');
 let studioViewMode = null;
+let studioWorkspaceStage = 'design';
+let studioImplementationTab = 'overview';
 let studioRenderSequence = 0;
+let studioLibraryRenderSequence = 0;
+let renderingStudioWorkspaceChatId = null;
+let renderedStudioWorkspaceChatId = null;
 const selectedStudioPlugins = new Map();
+const previousStudioGenerationInstructions = new Map();
+const studioComposerDrafts = new Map();
+const studioProposalsByWorkspace = new Map();
+const studioProposalPreviewModes = { manifest: 'proposal', definition: 'proposal' };
 let activeStudioGeneration = null;
 let activeStudioProposalGeneration = null;
 let currentStudioDraftTarget = null;
 let currentStudioProposal = null;
+let studioPromptChatId = null;
+let studioOperationChatId = null;
 const settingsToggle = document.getElementById("settingsToggle");
 const settingsPanel = document.getElementById("settingsPanel");
 const routingPreferencesScript=document.createElement('script');routingPreferencesScript.src='/routing-preferences.js';document.head.appendChild(routingPreferencesScript);
@@ -331,6 +354,20 @@ function invalidateGeneration(chatId = null) {
 }
 function replaceSession() {
     sessionEpoch++;
+    activeStudioGeneration?.controller.abort();
+    activeStudioProposalGeneration?.controller.abort();
+    activeStudioGeneration = null;
+    activeStudioProposalGeneration = null;
+    studioComposerDrafts.clear();
+    previousStudioGenerationInstructions.clear();
+    studioProposalsByWorkspace.clear();
+    selectedStudioPlugins.clear();
+    currentStudioProposal = null;
+    studioPromptChatId = null;
+    studioOperationChatId = null;
+    setStudioOperation('');
+    renderedStudioWorkspaceChatId = null;
+    renderingStudioWorkspaceChatId = null;
     globalThis.chatRoutingPreferences?.reset();
     globalThis.chatModelSelector?.reset();
     invalidateGeneration();
@@ -638,6 +675,13 @@ function studioApiStatus(message, isError = false) {
     pluginStudioStatus.classList.toggle('error', isError);
 }
 
+function setStudioOperation(message, kind = 'none') {
+    pluginStudioOperationStatus.textContent = message || '';
+    pluginStudioOperation.hidden = !message;
+    pluginStudioGenerateCancel.hidden = kind !== 'proposal';
+    pluginStudioStop.hidden = kind !== 'chat';
+}
+
 async function renameDefaultStudioConversation(chatId, requestedTitle) {
     const chatData = chatStore.chats[chatId];
     if (!chatData || chatData.conversationKind !== 'plugin-studio' || chatData.title !== 'New Plugin') return null;
@@ -669,6 +713,80 @@ function studioNavigation(activeView, parent) {
     parent.appendChild(nav);
     return nav;
 }
+
+const STUDIO_STAGES = ['design', 'implementation', 'testing', 'review', 'release'];
+function setPluginStudioStage(stage, { focus = false } = {}) {
+    if (!STUDIO_STAGES.includes(stage)) return;
+    studioWorkspaceStage = stage;
+    for (const name of STUDIO_STAGES) {
+        const button = document.querySelector(`[data-studio-stage="${name}"]`);
+        const panel = document.getElementById(`pluginStage${name[0].toUpperCase()}${name.slice(1)}`);
+        if (!button || !panel) continue;
+        const selected = name === stage;
+        button.setAttribute('aria-selected', String(selected));
+        button.tabIndex = selected ? 0 : -1;
+        panel.hidden = !selected;
+        if (focus && selected) button.focus();
+    }
+}
+
+function setPluginStudioImplementationTab(tab, { focus = false } = {}) {
+    if (!['overview', 'manifest', 'definition'].includes(tab)) return;
+    studioImplementationTab = tab;
+    for (const button of document.querySelectorAll('[data-studio-implementation-tab]')) {
+        const selected = button.dataset.studioImplementationTab === tab;
+        button.setAttribute('aria-selected', String(selected));
+        button.tabIndex = selected ? 0 : -1;
+        if (focus && selected) button.focus();
+    }
+    for (const panel of document.querySelectorAll('[data-studio-implementation-panel]')) {
+        panel.hidden = panel.dataset.studioImplementationPanel !== tab;
+    }
+}
+
+function studioProposalWorkspaceKey(chatId, pluginId, version = null) {
+    return `${chatId}\u0000${pluginId || ''}\u0000${version || ''}`;
+}
+
+function restoreStudioProposalForWorkspace(chatId, pluginId, version = null) {
+    const key = studioProposalWorkspaceKey(chatId, pluginId, version);
+    if (currentStudioProposal && currentStudioProposal.workspaceKey !== key) clearStudioProposal({ forget: false });
+    const proposal = studioProposalsByWorkspace.get(key);
+    if (proposal && currentStudioProposal !== proposal) showStudioProposal(proposal);
+}
+
+function syncStudioGenerationReuseButton(chatId) {
+    const target = currentStudioDraftTarget?.chatId === chatId && !currentStudioDraftTarget.loading ? currentStudioDraftTarget : null;
+    const key = studioProposalWorkspaceKey(chatId, target?.pluginId || null, target?.version || null);
+    pluginStudioReuseGenerationInstruction.disabled = !previousStudioGenerationInstructions.has(key);
+}
+
+function installStudioTabNavigation(container, selector, activate) {
+    container?.addEventListener('keydown', event => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        const tabs = [...container.querySelectorAll(selector)];
+        const current = tabs.indexOf(document.activeElement);
+        if (current < 0 || !tabs.length) return;
+        event.preventDefault();
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+            (current + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+        activate(tabs[next].dataset.studioStage || tabs[next].dataset.studioImplementationTab, { focus: true });
+    });
+}
+
+pluginStudioStages?.addEventListener('click', event => {
+    const button = event.target.closest('[data-studio-stage]');
+    if (button) setPluginStudioStage(button.dataset.studioStage);
+});
+installStudioTabNavigation(pluginStudioStages, '[data-studio-stage]', setPluginStudioStage);
+document.querySelectorAll('[data-go-studio-stage]').forEach(button => button.addEventListener('click', () =>
+    setPluginStudioStage(button.dataset.goStudioStage)));
+const studioImplementationTabs = document.querySelector('.plugin-studio-subtabs');
+studioImplementationTabs?.addEventListener('click', event => {
+    const button = event.target.closest('[data-studio-implementation-tab]');
+    if (button) setPluginStudioImplementationTab(button.dataset.studioImplementationTab);
+});
+installStudioTabNavigation(studioImplementationTabs, '[data-studio-implementation-tab]', setPluginStudioImplementationTab);
 
 function createNewPluginConversation() { void createConversation('plugin-studio'); }
 
@@ -726,7 +844,7 @@ function renderPluginCreateForm(chatId, parent, retryPluginId = null, defaults =
     parent.appendChild(form);
 }
 
-function renderPluginVersionEditor(chatId, plugin, detail, versionInfo, version, parent, sequence) {
+function renderPluginVersionEditor(chatId, plugin, overview, manifestParent, definitionParent, versionInfo, version, sequence) {
     const state = versionInfo.lifecycleState;
     const immutable = state !== 'Draft';
     const metadata = studioNode('div', 'plugin-version-metadata');
@@ -742,10 +860,16 @@ function renderPluginVersionEditor(chatId, plugin, detail, versionInfo, version,
     const definitionEditor = studioNode('textarea', 'plugin-json-editor'); definitionEditor.spellcheck = false; definitionEditor.rows = 18;
     definitionEditor.value = JSON.stringify(versionInfo.definition, null, 2); definitionEditor.readOnly = immutable;
     manifestLabel.appendChild(manifestEditor); definitionLabel.appendChild(definitionEditor);
-    parent.append(metadata, manifestLabel, definitionLabel, localStatus);
+    overview.append(metadata);
+    manifestParent.replaceChildren(manifestLabel);
+    definitionParent.replaceChildren(definitionLabel);
+    overview.appendChild(localStatus);
     if (!immutable) {
         const actions = studioNode('div', 'plugin-editor-actions');
         const save = studioButton('Save Draft', '', async () => {
+            if (activeStudioProposalGeneration?.chatId === chatId && activeStudioProposalGeneration.workspacePluginId === plugin.pluginId) {
+                activeStudioProposalGeneration.controller.abort();
+            }
             let manifest, definition;
             try { manifest = JSON.parse(manifestEditor.value); } catch { localStatus.textContent = 'Manifest JSON is invalid.'; manifestEditor.focus(); return; }
             try { definition = JSON.parse(definitionEditor.value); } catch { localStatus.textContent = 'Definition JSON is invalid.'; definitionEditor.focus(); return; }
@@ -755,6 +879,7 @@ function renderPluginVersionEditor(chatId, plugin, detail, versionInfo, version,
                     { method: 'PATCH', body: JSON.stringify({ manifest, definition }) });
                 if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId) return;
                 localStatus.textContent = 'Draft saved and structurally validated.';
+                renderedStudioWorkspaceChatId = null;
                 await renderPluginStudioConversation(chatId, plugin.pluginId, version);
             } catch (error) {
                 localStatus.textContent = error.code === 'PLUGIN_INVALID_MANIFEST' ? 'Manifest or definition does not match the supported schema.' :
@@ -762,17 +887,21 @@ function renderPluginVersionEditor(chatId, plugin, detail, versionInfo, version,
                 save.disabled = false;
             }
         });
-        actions.appendChild(save); parent.appendChild(actions);
+        actions.appendChild(save); overview.appendChild(actions);
     }
 }
 
 async function renderPluginStudioConversation(chatId, requestedPluginId, requestedVersion) {
     const sequence = ++studioRenderSequence;
     currentStudioDraftTarget = { chatId, loading: true };
-    pluginStudioContent.replaceChildren(); studioApiStatus('Loading private plugins…');
+    pluginStudioImplementationContent.replaceChildren();
+    pluginStudioManifestEditor.replaceChildren(); pluginStudioDefinitionEditor.replaceChildren();
+    pluginWorkspaceName.textContent = chatStore.chats[chatId]?.title || 'New Plugin';
+    pluginWorkspaceMetadata.textContent = 'Loading saved plugin details…';
+    studioApiStatus('Loading the private plugin workspace…');
     try {
         const rows = await pluginApi('/api/plugin-studio/plugins');
-        if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId || studioViewMode !== 'conversation') return;
+        if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId) return;
         const grouped = new Map();
         for (const row of rows) {
             if (row.developmentChatId !== chatId) continue;
@@ -783,51 +912,42 @@ async function renderPluginStudioConversation(chatId, requestedPluginId, request
         }
         const plugins = [...grouped.values()];
         for (const plugin of plugins) plugin.versions.sort((a, b) => String(b.versionCreatedAt || '').localeCompare(String(a.versionCreatedAt || '')));
-        studioApiStatus('Plugin definitions are private to this account. Use the development conversation with its selected local model.');
-        const toolbar = studioNode('div', 'plugin-studio-toolbar');
-        studioNavigation('workspace', toolbar);
-        toolbar.appendChild(studioButton('Create New Plugin', 'primary', createNewPluginConversation));
-        if (plugins.length) toolbar.appendChild(studioButton('Add plugin to workspace', '', () => {
-            const area = pluginStudioContent.querySelector('.plugin-create-slot');
-            area.replaceChildren(); renderPluginCreateForm(chatId, area);
-        }));
-        pluginStudioContent.appendChild(toolbar);
-        const slot = studioNode('div', 'plugin-create-slot'); pluginStudioContent.appendChild(slot);
-        const grid = studioNode('div', 'plugin-workspace-grid');
-        const list = studioNode('div', 'plugin-workspace-list');
-        const detailHost = studioNode('div', 'plugin-workspace-detail');
-        grid.append(list, detailHost); pluginStudioContent.appendChild(grid);
+        studioApiStatus('Design discussion and proposal generation are separate. Generation uses this conversation’s saved requirements.');
+        const overview = pluginStudioImplementationContent;
         if (!plugins.length) {
             currentStudioDraftTarget = null;
-            studioApiStatus('No plugins are associated with this Studio conversation yet. Create a private Draft to begin.');
-            renderPluginCreateForm(chatId, slot);
+            pluginWorkspaceName.textContent = chatStore.chats[chatId]?.title || 'New Plugin';
+            pluginWorkspaceMetadata.textContent = 'No saved plugin version yet.';
+            const intro = studioNode('p', 'plugin-studio-empty-draft', 'Create a private Draft here, or discuss requirements in Design first.');
+            overview.appendChild(intro);
+            renderPluginCreateForm(chatId, overview);
+            renderedStudioWorkspaceChatId = chatId;
+            syncStudioGenerationReuseButton(chatId);
+            restoreStudioProposalForWorkspace(chatId, null);
             return;
         }
         const chosenId = requestedPluginId || selectedStudioPlugins.get(chatId) || plugins[0].pluginId;
-        for (const item of plugins) {
-            const choice = studioButton('', 'plugin-workspace-choice', () => {
-                selectedStudioPlugins.set(chatId, item.pluginId);
-                void renderPluginStudioConversation(chatId, item.pluginId);
-            });
-            choice.append(studioNode('strong', '', item.name), studioNode('span', '', item.description || 'No description'),
-                studioNode('small', '', `${item.versions.length} version${item.versions.length === 1 ? '' : 's'} · ${item.versions[0]?.lifecycleState || 'No version'}`));
-            if (item.pluginId === chosenId) choice.classList.add('selected');
-            list.appendChild(choice);
-        }
         selectedStudioPlugins.set(chatId, chosenId);
         const plugin = await pluginApi(`/api/plugin-studio/plugins/${encodeURIComponent(chosenId)}`);
-        if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId || studioViewMode !== 'conversation') return;
-        detailHost.appendChild(studioNode('h2', '', plugin.name));
-        detailHost.appendChild(studioNode('p', 'plugin-description', plugin.description || 'No description'));
+        if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId) return;
+        pluginWorkspaceName.textContent = plugin.name;
         if (!plugin.versions.length) {
             currentStudioDraftTarget = { chatId, pluginId: plugin.pluginId, noDraft: true };
-            renderPluginCreateForm(chatId, detailHost, plugin.pluginId, plugin);
+            pluginWorkspaceMetadata.textContent = 'Draft identity · no version saved';
+            overview.appendChild(studioNode('p', 'plugin-description', plugin.description || 'No description'));
+            renderPluginCreateForm(chatId, overview, plugin.pluginId, plugin);
+            renderedStudioWorkspaceChatId = chatId;
+            syncStudioGenerationReuseButton(chatId);
+            restoreStudioProposalForWorkspace(chatId, plugin.pluginId, null);
             return;
         }
         const versionToolbar = studioNode('div', 'plugin-version-toolbar');
-        versionToolbar.appendChild(studioNode('h3', '', 'Version history'));
+        versionToolbar.appendChild(studioNode('h3', '', 'Saved Draft and version history'));
         versionToolbar.appendChild(studioButton('New Draft Version', '', async event => {
             const button = event.currentTarget; button.disabled = true;
+            if (activeStudioProposalGeneration?.chatId === chatId && activeStudioProposalGeneration.workspacePluginId === plugin.pluginId) {
+                activeStudioProposalGeneration.controller.abort();
+            }
             try {
                 const latest = plugin.versions[0];
                 const previous = await pluginApi(`/api/plugin-studio/plugins/${encodeURIComponent(plugin.pluginId)}/versions/${encodeURIComponent(latest.version)}`);
@@ -838,6 +958,7 @@ async function renderPluginStudioConversation(chatId, requestedPluginId, request
                 await pluginApi(`/api/plugin-studio/plugins/${encodeURIComponent(plugin.pluginId)}/versions`,
                     { method: 'POST', body: JSON.stringify({ manifest, definition: previous.definition }) });
                 selectedStudioPlugins.set(chatId, plugin.pluginId);
+                renderedStudioWorkspaceChatId = null;
                 await renderPluginStudioConversation(chatId, plugin.pluginId, next);
             } catch (error) {
                 if (sequence === studioRenderSequence) { studioApiStatus(`Could not create Draft (${error.code || error.message || 'request failed'}).`, true); button.disabled = false; }
@@ -845,22 +966,36 @@ async function renderPluginStudioConversation(chatId, requestedPluginId, request
         }));
         const history = studioNode('div', 'plugin-version-history');
         for (const item of plugin.versions) {
-            const button = studioButton(`${item.version} · ${item.lifecycleState} · ${item.runtimeKind}`, 'plugin-version-choice', () =>
-                void renderPluginStudioConversation(chatId, plugin.pluginId, item.version));
+            const button = studioButton(`${item.version} · ${item.lifecycleState} · ${item.runtimeKind}`, 'plugin-version-choice', () => {
+                if (activeStudioProposalGeneration?.chatId === chatId && activeStudioProposalGeneration.workspaceVersion !== item.version) {
+                    activeStudioProposalGeneration.controller.abort();
+                }
+                renderedStudioWorkspaceChatId = null;
+                void renderPluginStudioConversation(chatId, plugin.pluginId, item.version);
+            });
             if (item.version === (requestedVersion || plugin.versions[0].version)) button.classList.add('selected');
             history.appendChild(button);
         }
-        versionToolbar.appendChild(history); detailHost.appendChild(versionToolbar);
+        versionToolbar.appendChild(history); overview.appendChild(studioNode('p', 'plugin-description', plugin.description || 'No description'));
+        overview.appendChild(versionToolbar);
         const version = requestedVersion || plugin.versions[0].version;
         const versionInfo = await pluginApi(`/api/plugin-studio/plugins/${encodeURIComponent(plugin.pluginId)}/versions/${encodeURIComponent(version)}`);
-        if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId || studioViewMode !== 'conversation') return;
+        if (sequence !== studioRenderSequence || chatStore.activeChatId !== chatId) return;
         currentStudioDraftTarget = { chatId, pluginId: plugin.pluginId, version: versionInfo.version,
             lifecycleState: versionInfo.lifecycleState };
-        renderPluginVersionEditor(chatId, plugin, detailHost, versionInfo, version, detailHost, sequence);
+        pluginWorkspaceMetadata.textContent = `Version ${versionInfo.version} · ${versionInfo.runtimeKind} · ${versionInfo.lifecycleState}`;
+        renderPluginVersionEditor(chatId, plugin, overview, pluginStudioManifestEditor, pluginStudioDefinitionEditor,
+            versionInfo, version, sequence);
+        updateStudioProposalViews();
+        renderedStudioWorkspaceChatId = chatId;
+        syncStudioGenerationReuseButton(chatId);
+        restoreStudioProposalForWorkspace(chatId, plugin.pluginId, versionInfo.version);
     } catch (error) {
         if (sequence !== studioRenderSequence) return;
+        renderedStudioWorkspaceChatId = null;
         currentStudioDraftTarget = { chatId, unavailable: true };
-        pluginStudioContent.replaceChildren(studioNode('p', 'plugin-error', `Plugin workspace is unavailable (${error.code || 'request failed'}).`));
+        pluginStudioImplementationContent.replaceChildren(studioNode('p', 'plugin-error', `Plugin workspace is unavailable (${error.code || 'request failed'}).`));
+        pluginWorkspaceMetadata.textContent = 'Saved plugin details are unavailable.';
         studioApiStatus('The private plugin registry could not be loaded.', true);
     }
 }
@@ -878,12 +1013,12 @@ function groupPluginRows(rows) {
 }
 
 async function renderPluginLibrary() {
-    const sequence = ++studioRenderSequence;
+    const sequence = ++studioLibraryRenderSequence;
     pluginStudioTitle.textContent = 'Plugin Studio';
     pluginStudioContent.replaceChildren(); studioApiStatus('Loading your private plugin library…');
     try {
         const plugins = groupPluginRows(await pluginApi('/api/plugin-studio/plugins'));
-        if (sequence !== studioRenderSequence || studioViewMode !== 'library') return;
+        if (sequence !== studioLibraryRenderSequence || studioViewMode !== 'library') return;
         studioApiStatus('Private plugins are visible only to their owner. Test, publish, and activation are not available yet.');
         const toolbar = studioNode('div', 'plugin-studio-toolbar');
         studioNavigation('library', toolbar);
@@ -901,6 +1036,12 @@ async function renderPluginLibrary() {
             const conversation = Object.entries(chatStore.chats).find(([id]) => id === plugin.developmentChatId);
             const navigate = studioButton(conversation ? `Open Workspace: ${conversation[1].title}` : 'Studio conversation unavailable', '', () => {
                 if (!conversation) return;
+                if (activeStudioProposalGeneration?.chatId === conversation[0] &&
+                    activeStudioProposalGeneration.workspacePluginId !== plugin.pluginId) {
+                    activeStudioProposalGeneration.controller.abort();
+                }
+                selectedStudioPlugins.set(conversation[0], plugin.pluginId);
+                renderedStudioWorkspaceChatId = null;
                 studioViewMode = 'conversation'; chatStore.activeChatId = conversation[0];
                 messages = chatStore.chats[conversation[0]].messages;
                 globalThis.chatModelSelector?.selectConversation(chatStore.chats[conversation[0]].modelSelection,
@@ -921,7 +1062,7 @@ async function renderPluginLibrary() {
         }
         pluginStudioContent.appendChild(cards);
     } catch (error) {
-        if (sequence !== studioRenderSequence) return;
+        if (sequence !== studioLibraryRenderSequence) return;
         pluginStudioContent.replaceChildren(studioNode('p', 'plugin-error', `Plugin library is unavailable (${error.code || 'request failed'}).`));
         studioApiStatus('The private plugin registry could not be loaded.', true);
     }
@@ -973,6 +1114,14 @@ function renderStudioHistory(chatId, force = false) {
     pluginStudioMessages.scrollTop = pluginStudioMessages.scrollHeight;
 }
 
+function rememberStudioComposerDraft(chatId = chatStore.activeChatId) {
+    if (chatId && chatStore.chats[chatId]?.conversationKind === 'plugin-studio') {
+        studioComposerDrafts.set(`${sessionEpoch}:${chatId}`, pluginStudioPrompt.value);
+    }
+}
+
+pluginStudioPrompt?.addEventListener('input', () => rememberStudioComposerDraft());
+
 async function refreshStudioHistory(chatId, generation) {
     const response = await fetch(`/api/chats/${encodeURIComponent(chatId)}/messages`,
         { credentials: 'same-origin', cache: 'no-store' });
@@ -1001,11 +1150,14 @@ async function sendStudioMessage(event) {
     }
     const generation = { chatId, chat: chatData, epoch: sessionEpoch, controller: new AbortController() };
     activeStudioGeneration = generation;
+    studioOperationChatId = chatId;
+    setStudioOperation('Checking the selected local model…', 'chat');
     const userBubble = appendStudioMessage('user', content);
     const assistantBubble = appendStudioMessage('assistant', '');
     assistantBubble.body.classList.add('streaming');
     const originalPrompt = pluginStudioPrompt.value;
     pluginStudioPrompt.value = '';
+    rememberStudioComposerDraft(chatId);
     pluginStudioSend.disabled = true;
     pluginStudioStop.hidden = false;
     pluginStudioInferenceStatus.textContent = 'Checking the selected local model…';
@@ -1028,6 +1180,7 @@ async function sendStudioMessage(event) {
         try { provider = decodeURIComponent(response.headers.get('X-Chat-Provider') || ''); } catch {}
         try { model = decodeURIComponent(response.headers.get('X-Chat-Model') || ''); } catch {}
         const identity = { provider, model };
+        setStudioOperation(`Streaming from ${[provider, model].filter(Boolean).join(' / ') || 'the selected local model'}…`, 'chat');
         assistantBubble.item.querySelector('strong').textContent = `Development assistant · ${[provider, model].filter(Boolean).join(' / ')}`;
         pluginStudioInferenceStatus.textContent = `Streaming from ${[provider, model].filter(Boolean).join(' / ') || 'the selected local model'}…`;
         await readAssistantStream(response.body.getReader(), chunk => {
@@ -1043,6 +1196,7 @@ async function sendStudioMessage(event) {
         if (!studioGenerationIsCurrent(generation)) return;
         assistantBubble.body.classList.remove('streaming');
         pluginStudioInferenceStatus.textContent = 'Response completed and saved in this Plugin Chat.';
+        setStudioOperation('Design response completed and saved in this Plugin Chat.');
         assistantBubble.item.dataset.responseStatus = 'completed';
         assistantBubble.item.dataset.executionModel = `${identity.provider} / ${identity.model}`;
     } catch (error) {
@@ -1052,15 +1206,23 @@ async function sendStudioMessage(event) {
         if (generation.controller.signal.aborted || error.name === 'AbortError') {
             assistantBubble.body.textContent = output;
             pluginStudioInferenceStatus.textContent = 'Generation stopped. Any partial response is retained in the conversation.';
+            setStudioOperation('Design response stopped. Any partial response is retained in the conversation.');
         } else {
             assistantBubble.item.remove();
             pluginStudioInferenceStatus.textContent = error.message || 'Plugin Studio inference failed.';
-            if (!generation.accepted && chatStore.activeChatId === chatId && !pluginStudioPrompt.value) pluginStudioPrompt.value = originalPrompt;
+            setStudioOperation(error.message || 'Plugin Studio inference failed.');
+            if (!generation.accepted && chatStore.activeChatId === chatId && !pluginStudioPrompt.value) {
+                pluginStudioPrompt.value = originalPrompt;
+                rememberStudioComposerDraft(chatId);
+            }
         }
     } finally {
         if (activeStudioGeneration === generation) activeStudioGeneration = null;
         pluginStudioSend.disabled = false;
-        pluginStudioStop.hidden = true;
+        if (studioOperationChatId === chatId) {
+            if (chatStore.activeChatId !== chatId) { setStudioOperation(''); studioOperationChatId = null; }
+            else setStudioOperation(pluginStudioOperationStatus.textContent);
+        }
         if (generation.epoch === sessionEpoch && chatStore.chats[chatId] === chatData) {
             try { await refreshStudioHistory(chatId, generation); }
             catch { renderStudioHistory(chatId, true); }
@@ -1068,16 +1230,49 @@ async function sendStudioMessage(event) {
     }
 }
 
-function clearStudioProposal() {
+function clearStudioProposal({ forget = true } = {}) {
+    if (forget && currentStudioProposal?.workspaceKey) studioProposalsByWorkspace.delete(currentStudioProposal.workspaceKey);
     currentStudioProposal = null;
     pluginStudioProposalReview.hidden = true;
     pluginStudioProposalProvenance.textContent = '';
     pluginStudioProposalManifest.textContent = '';
     pluginStudioProposalDefinition.textContent = '';
+    pluginStudioProposalStatus.textContent = 'No unapplied proposal. The saved Draft remains available below.';
+    for (const kind of ['manifest', 'definition']) studioProposalPreviewModes[kind] = 'draft';
+    updateStudioProposalViews();
 }
 
+function updateStudioProposalViews() {
+    const proposal = currentStudioProposal;
+    pluginStudioProposalReview.hidden = !proposal;
+    for (const kind of ['manifest', 'definition']) {
+        const preview = document.getElementById(`pluginStudioProposal${kind[0].toUpperCase()}${kind.slice(1)}`);
+        const editor = document.getElementById(kind === 'manifest' ? 'pluginStudioManifestEditor' : 'pluginStudioDefinitionEditor');
+        const toggle = document.querySelector(`[data-studio-draft-mode="${kind}"]`);
+        const hasDraft = !!editor?.childElementCount;
+        const showingProposal = !!proposal && studioProposalPreviewModes[kind] === 'proposal';
+        if (preview) preview.hidden = !showingProposal;
+        if (editor) editor.hidden = showingProposal;
+        if (toggle) {
+            toggle.hidden = !proposal || !hasDraft;
+            toggle.textContent = showingProposal ? `Edit saved Draft ${kind}` : `Preview generated ${kind}`;
+        }
+    }
+}
+
+document.querySelectorAll('[data-studio-draft-mode]').forEach(button => button.addEventListener('click', () => {
+    const kind = button.dataset.studioDraftMode;
+    if (!['manifest', 'definition'].includes(kind) || !currentStudioProposal) return;
+    studioProposalPreviewModes[kind] = studioProposalPreviewModes[kind] === 'proposal' ? 'draft' : 'proposal';
+    updateStudioProposalViews();
+}));
+
 function showStudioProposal(proposal) {
+    proposal.workspaceKey ||= studioProposalWorkspaceKey(proposal.chatId, proposal.workspacePluginId, proposal.workspaceVersion);
     currentStudioProposal = proposal;
+    studioProposalsByWorkspace.set(proposal.workspaceKey, proposal);
+    studioProposalPreviewModes.manifest = 'proposal';
+    studioProposalPreviewModes.definition = 'proposal';
     pluginStudioProposalTitle.textContent = proposal.manifest.name;
     pluginStudioProposalDescription.textContent = proposal.manifest.description;
     const provenance = proposal.provenance;
@@ -1088,54 +1283,78 @@ function showStudioProposal(proposal) {
     pluginStudioProposalValidation.textContent = proposal.structuralValidation.message;
     pluginStudioProposalManifest.textContent = JSON.stringify(proposal.manifest, null, 2);
     pluginStudioProposalDefinition.textContent = JSON.stringify(proposal.definition, null, 2);
-    pluginStudioProposalReview.hidden = false;
+    pluginStudioProposalStatus.textContent = 'Unapplied proposal. The saved Draft has not changed.';
+    updateStudioProposalViews();
 }
 
 async function generateStudioProposal() {
     const chatId = chatStore.activeChatId;
     const chatData = chatStore.chats[chatId];
-    const instruction = pluginStudioPrompt.value.trim();
+    const submittedInstruction = pluginStudioGenerationInstruction.value.trim();
+    const instruction = submittedInstruction ||
+        'Generate a structured plugin proposal from the requirements and decisions recorded in this Plugin Studio conversation. Preserve the intent of the current Draft when updating it. Return only a proposal supported by the available declarative runtime.';
     if (!chatId || chatData?.conversationKind !== 'plugin-studio' || activeStudioGeneration || activeStudioProposalGeneration) return;
-    if (!instruction) {
-        pluginStudioInferenceStatus.textContent = 'Enter the plugin requirements, then choose Generate Plugin Proposal.';
-        pluginStudioPrompt.focus();
-        return;
-    }
     const target = currentStudioDraftTarget?.chatId === chatId ? currentStudioDraftTarget : null;
     if (target?.loading || target?.unavailable || target?.noDraft || target?.lifecycleState && target.lifecycleState !== 'Draft') {
-        pluginStudioInferenceStatus.textContent = target?.loading ? 'Wait for the current plugin workspace to finish loading.' :
+        pluginStudioProposalStatus.textContent = target?.loading ? 'Wait for the current plugin workspace to finish loading.' :
             target?.noDraft ? 'Create a Draft version in this plugin before generating a proposal for it.' :
                 target?.lifecycleState ? 'This version is immutable. Select or create a Draft version first.' : 'The current workspace must load before generating a proposal.';
         return;
     }
-    const generation = { chatId, chat: chatData, selectionRevision: chatData.modelSelectionRevision,
+    const generation = { chatId, chat: chatData, workspacePluginId: target?.pluginId || null,
+        workspaceVersion: target?.version || null,
+        selectionRevision: chatData.modelSelectionRevision,
         epoch: sessionEpoch, controller: new AbortController() };
     activeStudioProposalGeneration = generation;
+    studioOperationChatId = chatId;
+    setStudioOperation('Generating and structurally validating a proposal…', 'proposal');
     pluginStudioGenerate.disabled = true;
     pluginStudioGenerateCancel.hidden = false;
-    pluginStudioInferenceStatus.textContent = 'Generating and structurally validating a proposal…';
+    pluginStudioProposalStatus.textContent = 'Generating and structurally validating a proposal…';
     try {
         const response = await pluginApi('/api/plugin-studio/generate', { method: 'POST', signal: generation.controller.signal,
         body: JSON.stringify({ chatId, instruction, requestId: crypto.randomUUID(), modelSelectionRevision: chatData.modelSelectionRevision,
                 ...(target?.pluginId ? { targetPluginId: target.pluginId, targetVersion: target.version } : {}) }) });
         if (activeStudioProposalGeneration !== generation || !isStudioGenerationVisible(generation)) return;
+        const currentWorkspace = currentStudioDraftTarget?.chatId === chatId ? currentStudioDraftTarget : null;
+        if ((selectedStudioPlugins.get(chatId) || null) !== generation.workspacePluginId ||
+            (generation.workspacePluginId && currentWorkspace?.version !== generation.workspaceVersion)) {
+            void pluginApi(`/api/plugin-studio/proposals/${encodeURIComponent(response.proposalId)}/discard`, { method: 'POST' }).catch(() => {});
+            pluginStudioProposalStatus.textContent = 'The selected plugin workspace changed during generation. The proposal was discarded.';
+            setStudioOperation(pluginStudioProposalStatus.textContent);
+            return;
+        }
         if (chatData.modelSelectionRevision !== generation.selectionRevision ||
             response.provenance?.modelSelectionRevision !== generation.selectionRevision) {
             void pluginApi(`/api/plugin-studio/proposals/${encodeURIComponent(response.proposalId)}/discard`, { method: 'POST' }).catch(() => {});
-            pluginStudioInferenceStatus.textContent = 'The selected model changed during generation. The proposal was discarded.';
+            pluginStudioProposalStatus.textContent = 'The selected model changed during generation. The proposal was discarded.';
+            setStudioOperation(pluginStudioProposalStatus.textContent);
             return;
         }
-        showStudioProposal({ ...response, chatId, baseModelSelectionRevision: generation.selectionRevision });
-        pluginStudioInferenceStatus.textContent = 'Proposal ready for review. It has not been executed or tested.';
+        showStudioProposal({ ...response, chatId, workspacePluginId: generation.workspacePluginId,
+            workspaceVersion: generation.workspaceVersion,
+            baseModelSelectionRevision: generation.selectionRevision });
+        pluginStudioProposalStatus.textContent = 'Proposal ready for review. It has not been executed or tested.';
+        setStudioOperation('Proposal ready in Implementation. It is not applied, executed, or tested.');
+        previousStudioGenerationInstructions.set(studioProposalWorkspaceKey(chatId,
+            generation.workspacePluginId, generation.workspaceVersion), instruction);
+        syncStudioGenerationReuseButton(chatId);
+        if (submittedInstruction && pluginStudioGenerationInstruction.value.trim() === submittedInstruction) {
+            pluginStudioGenerationInstruction.value = '';
+        }
     } catch (error) {
         if (!isStudioGenerationVisible(generation)) return;
-        pluginStudioInferenceStatus.textContent = generation.controller.signal.aborted
+        pluginStudioProposalStatus.textContent = generation.controller.signal.aborted
             ? 'Generation cancelled. The saved Draft was not changed.'
             : `Proposal was not created (${error.code || 'request failed'}). The saved Draft was not changed.`;
+        setStudioOperation(pluginStudioProposalStatus.textContent);
     } finally {
         if (activeStudioProposalGeneration === generation) activeStudioProposalGeneration = null;
         pluginStudioGenerate.disabled = false;
-        pluginStudioGenerateCancel.hidden = true;
+        if (studioOperationChatId === chatId) {
+            if (chatStore.activeChatId !== chatId) { setStudioOperation(''); studioOperationChatId = null; }
+            else setStudioOperation(pluginStudioOperationStatus.textContent);
+        }
         if (generation.epoch === sessionEpoch && chatStore.chats[chatId] === chatData) {
             try { await refreshStudioHistory(chatId, generation); } catch { /* A failed generation leaves the prior history available. */ }
         }
@@ -1154,7 +1373,7 @@ async function applyStudioProposal() {
         const result = await pluginApi(`/api/plugin-studio/proposals/${encodeURIComponent(proposal.proposalId)}/apply`, { method: 'POST' });
         clearStudioProposal();
         selectedStudioPlugins.set(proposal.chatId, result.pluginId);
-        pluginStudioInferenceStatus.textContent = result.created
+        pluginStudioProposalStatus.textContent = result.created
             ? 'Private plugin and Draft created from the reviewed proposal. No execution or testing occurred.'
             : 'Draft updated from the reviewed proposal. No execution or testing occurred.';
         await renderPluginStudioConversation(proposal.chatId, result.pluginId, result.version);
@@ -1174,7 +1393,7 @@ async function discardStudioProposal() {
     try {
         await pluginApi(`/api/plugin-studio/proposals/${encodeURIComponent(proposal.proposalId)}/discard`, { method: 'POST' });
         clearStudioProposal();
-        pluginStudioInferenceStatus.textContent = 'Proposal discarded. The saved Draft was not changed.';
+        pluginStudioProposalStatus.textContent = 'Proposal discarded. The saved Draft was not changed.';
     } catch (error) {
         pluginStudioProposalValidation.textContent = `Proposal could not be discarded (${error.code || 'request failed'}).`;
     } finally {
@@ -1185,7 +1404,17 @@ async function discardStudioProposal() {
 
 pluginStudioComposer?.addEventListener('submit', event => { void sendStudioMessage(event); });
 pluginStudioGenerate?.addEventListener('click', () => { void generateStudioProposal(); });
+pluginStudioReuseGenerationInstruction?.addEventListener('click', () => {
+    const chatId = chatStore.activeChatId;
+    const target = currentStudioDraftTarget?.chatId === chatId && !currentStudioDraftTarget.loading ? currentStudioDraftTarget : null;
+    const key = studioProposalWorkspaceKey(chatId, target?.pluginId || null, target?.version || null);
+    const previous = previousStudioGenerationInstructions.get(key);
+    if (typeof previous !== 'string') return;
+    pluginStudioGenerationInstruction.value = previous;
+    pluginStudioGenerationInstruction.focus();
+});
 pluginStudioGenerateCancel?.addEventListener('click', () => {
+    setStudioOperation('Cancelling proposal generation…', 'proposal');
     activeStudioProposalGeneration?.controller.abort();
 });
 pluginStudioProposalApply?.addEventListener('click', () => { void applyStudioProposal(); });
@@ -1193,37 +1422,66 @@ pluginStudioProposalDiscard?.addEventListener('click', () => { void discardStudi
 pluginStudioStop?.addEventListener('click', () => {
     if (activeStudioGeneration) {
         pluginStudioInferenceStatus.textContent = 'Stopping generation…';
+        setStudioOperation('Stopping Design response…', 'chat');
         activeStudioGeneration.controller.abort();
     }
 });
 
 function syncConversationView() {
     const active = chatStore.chats[chatStore.activeChatId];
-    abortStudioGenerationIfLeaving(active?.conversationKind === 'plugin-studio' && studioViewMode !== 'library' ? chatStore.activeChatId : null);
+    if (studioOperationChatId && studioOperationChatId !== chatStore.activeChatId) {
+        setStudioOperation('');
+        studioOperationChatId = null;
+    }
+    abortStudioGenerationIfLeaving(active?.conversationKind === 'plugin-studio' ? chatStore.activeChatId : null);
     if (activeStudioProposalGeneration && activeStudioProposalGeneration.chatId !== chatStore.activeChatId) activeStudioProposalGeneration.controller.abort();
-    if (currentStudioProposal && currentStudioProposal.chatId !== chatStore.activeChatId) clearStudioProposal();
+    if (currentStudioProposal && currentStudioProposal.chatId !== chatStore.activeChatId) clearStudioProposal({ forget: false });
     if (active?.conversationKind === 'plugin-studio' && studioViewMode !== 'library') studioViewMode = 'conversation';
     if (studioViewMode === 'library' || studioViewMode === 'workspace' || active?.conversationKind === 'plugin-studio') {
         chat.hidden = true; pluginStudioView.hidden = false; chatFooter.hidden = true;
         if (studioViewMode === 'library') {
+            pluginStudioContent.hidden = false;
             pluginStudioConversation.hidden = true;
             pluginStudioTitle.textContent = 'Plugin Studio';
             if (chatModelPickerHome && chatModelPicker && chatModelPicker.parentElement !== chatModelPickerHome) chatModelPickerHome.appendChild(chatModelPicker);
             void renderPluginLibrary();
         } else if (studioViewMode === 'workspace' && active?.conversationKind !== 'plugin-studio') {
+            pluginStudioContent.hidden = false;
             pluginStudioConversation.hidden = true;
             pluginStudioTitle.textContent = 'Workspace';
             if (chatModelPickerHome && chatModelPicker && chatModelPicker.parentElement !== chatModelPickerHome) chatModelPickerHome.appendChild(chatModelPicker);
             renderStudioWorkspaceLanding();
         } else {
-            pluginStudioTitle.textContent = 'Workspace';
+            if (studioPromptChatId !== chatStore.activeChatId) {
+                rememberStudioComposerDraft(studioPromptChatId);
+                studioPromptChatId = chatStore.activeChatId;
+                pluginStudioPrompt.value = studioComposerDrafts.get(`${sessionEpoch}:${studioPromptChatId}`) || '';
+            }
+            pluginStudioContent.hidden = true;
+            pluginStudioTitle.textContent = 'Plugin Studio';
             if (studioModelSlot && chatModelPicker && chatModelPicker.parentElement !== studioModelSlot) studioModelSlot.appendChild(chatModelPicker);
             pluginStudioConversation.hidden = false;
             renderStudioHistory(chatStore.activeChatId);
-            void renderPluginStudioConversation(chatStore.activeChatId);
+            if (renderedStudioWorkspaceChatId !== chatStore.activeChatId && renderingStudioWorkspaceChatId !== chatStore.activeChatId) {
+                setPluginStudioStage('design');
+                setPluginStudioImplementationTab('overview');
+                clearStudioProposal();
+                pluginStudioGenerationInstruction.value = '';
+                syncStudioGenerationReuseButton(chatStore.activeChatId);
+                const chatId = chatStore.activeChatId;
+                renderingStudioWorkspaceChatId = chatId;
+                void renderPluginStudioConversation(chatId).finally(() => {
+                    if (renderingStudioWorkspaceChatId === chatId) renderingStudioWorkspaceChatId = null;
+                });
+            }
+            const selectedPluginId = selectedStudioPlugins.get(chatStore.activeChatId) || null;
+            const activeWorkspace = currentStudioDraftTarget?.chatId === chatStore.activeChatId &&
+                currentStudioDraftTarget.pluginId === selectedPluginId ? currentStudioDraftTarget : null;
+            restoreStudioProposalForWorkspace(chatStore.activeChatId, selectedPluginId, activeWorkspace?.version || null);
         }
     } else {
         studioViewMode = null; studioRenderSequence++;
+        pluginStudioContent.hidden = false;
         pluginStudioConversation.hidden = true;
         chat.hidden = false; pluginStudioView.hidden = true; chatFooter.hidden = false;
         if (chatModelPickerHome && chatModelPicker && chatModelPicker.parentElement !== chatModelPickerHome) chatModelPickerHome.appendChild(chatModelPicker);
@@ -1234,11 +1492,14 @@ function renderStudioWorkspaceLanding() {
     const toolbar = studioNode('div', 'plugin-studio-toolbar');
     studioNavigation('workspace', toolbar);
     toolbar.appendChild(studioButton('Create New Plugin', 'primary', createNewPluginConversation));
-    pluginStudioContent.replaceChildren(toolbar, studioNode('p', '', 'Open a Plugin Chat from the sidebar or My Plugins, or create a new plugin workspace.'));
-    studioApiStatus('Workspace definitions are private. Start a Plugin Chat to discuss plugin design with a configured local model.');
+    pluginStudioContent.replaceChildren(toolbar,
+        studioNode('p', '', 'Create a Plugin Chat to open a full-width development workspace, or return to My Plugins to manage saved plugins.'));
+    studioApiStatus('Plugin workspaces are private and use their conversation’s selected local development model.');
 }
 
 function openPluginLibrary() { studioViewMode = 'library'; syncConversationView(); }
+
+pluginStudioBackToLibrary?.addEventListener('click', openPluginLibrary);
 
 function openStudioWorkspace() {
     const active = chatStore.chats[chatStore.activeChatId];
@@ -1940,6 +2201,7 @@ async function saveActiveConversationModelSelection(selection) {
     if (!chatId || !target || target.lifecyclePending) return;
     if (activeStudioProposalGeneration?.chatId === chatId) activeStudioProposalGeneration.controller.abort();
     if (currentStudioProposal?.chatId === chatId) clearStudioProposal();
+    for (const [key, proposal] of studioProposalsByWorkspace) if (proposal.chatId === chatId) studioProposalsByWorkspace.delete(key);
     const normalized = selection ? { providerId: selection.providerId, model: selection.model } : null;
     const save = chatModelSelectionSaveQueue.then(async () => {
         const response = await fetch(`/api/chats/${encodeURIComponent(chatId)}/model-selection`, {

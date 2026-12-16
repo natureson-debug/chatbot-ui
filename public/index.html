@@ -159,33 +159,79 @@
                 <div id="studioModelSlot" class="studio-model-slot"></div>
             </div>
             <p id="pluginStudioStatus" class="plugin-studio-status" role="status" aria-live="polite"></p>
+            <div id="pluginStudioOperation" class="plugin-studio-operation" hidden>
+                <span id="pluginStudioOperationStatus" role="status" aria-live="polite"></span>
+                <button id="pluginStudioGenerateCancel" type="button" hidden>Cancel proposal generation</button>
+                <button id="pluginStudioStop" type="button" hidden>Stop response</button>
+            </div>
             <div id="pluginStudioContent" class="plugin-studio-content"></div>
             <section id="pluginStudioConversation" class="plugin-studio-conversation" aria-label="Plugin development conversation" hidden>
-                <h2>Development conversation</h2>
-                <section id="pluginStudioProposalReview" class="plugin-studio-proposal" aria-label="Generated plugin proposal" hidden>
-                    <h3 id="pluginStudioProposalTitle">Generated proposal</h3>
-                    <p id="pluginStudioProposalDescription"></p>
-                    <p id="pluginStudioProposalProvenance" class="plugin-studio-proposal-provenance"></p>
-                    <p id="pluginStudioProposalValidation" role="status"></p>
-                    <details><summary>Manifest preview</summary><pre id="pluginStudioProposalManifest"></pre></details>
-                    <details><summary>Declarative definition preview</summary><pre id="pluginStudioProposalDefinition"></pre></details>
-                    <div class="plugin-studio-composer-actions">
-                        <button id="pluginStudioProposalApply" type="button">Apply to Draft</button>
-                        <button id="pluginStudioProposalDiscard" type="button">Discard Proposal</button>
-                    </div>
+                <header class="plugin-workspace-header">
+                    <div><h2 id="pluginWorkspaceName">New Plugin</h2><p id="pluginWorkspaceMetadata">No saved plugin version yet.</p></div>
+                    <button id="pluginStudioBackToLibrary" type="button">My Plugins</button>
+                </header>
+                <nav id="pluginStudioStages" class="plugin-studio-stages" aria-label="Plugin development stages" role="tablist">
+                    <button type="button" role="tab" id="pluginStageDesignTab" aria-controls="pluginStageDesign" aria-selected="true" data-studio-stage="design">Design</button>
+                    <button type="button" role="tab" id="pluginStageImplementationTab" aria-controls="pluginStageImplementation" aria-selected="false" data-studio-stage="implementation" tabindex="-1">Implementation</button>
+                    <button type="button" role="tab" id="pluginStageTestingTab" aria-controls="pluginStageTesting" aria-selected="false" data-studio-stage="testing" tabindex="-1">Testing</button>
+                    <button type="button" role="tab" id="pluginStageReviewTab" aria-controls="pluginStageReview" aria-selected="false" data-studio-stage="review" tabindex="-1">Review</button>
+                    <button type="button" role="tab" id="pluginStageReleaseTab" aria-controls="pluginStageRelease" aria-selected="false" data-studio-stage="release" tabindex="-1">Release</button>
+                </nav>
+                <section id="pluginStageDesign" class="plugin-studio-stage" role="tabpanel" aria-labelledby="pluginStageDesignTab">
+                    <h3>Design conversation</h3>
+                    <div id="pluginStudioMessages" class="plugin-studio-messages" aria-live="polite"></div>
+                    <form id="pluginStudioComposer" class="plugin-studio-composer">
+                        <label for="pluginStudioPrompt">Message the local development model</label>
+                        <textarea id="pluginStudioPrompt" rows="3" maxlength="65536" placeholder="Describe the plugin behavior or ask a design question"></textarea>
+                        <div class="plugin-studio-composer-actions">
+                            <span id="pluginStudioInferenceStatus" role="status" aria-live="polite">Messages use this conversation’s selected local model.</span>
+                            <button id="pluginStudioSend" type="submit">Send</button>
+                            <button type="button" data-go-studio-stage="implementation">Continue to Implementation</button>
+                        </div>
+                    </form>
                 </section>
-                <div id="pluginStudioMessages" class="plugin-studio-messages" aria-live="polite"></div>
-                <form id="pluginStudioComposer" class="plugin-studio-composer">
-                    <label for="pluginStudioPrompt">Message the local development model</label>
-                    <textarea id="pluginStudioPrompt" rows="3" maxlength="65536" placeholder="Describe the plugin behavior or ask a design question"></textarea>
-                    <div class="plugin-studio-composer-actions">
-                        <span id="pluginStudioInferenceStatus" role="status" aria-live="polite">Messages use this conversation’s selected local model.</span>
-                        <button id="pluginStudioGenerate" type="button">Generate Plugin Proposal</button>
-                        <button id="pluginStudioGenerateCancel" type="button" hidden>Cancel Generation</button>
-                        <button id="pluginStudioSend" type="submit">Send</button>
-                        <button id="pluginStudioStop" type="button" hidden>Stop</button>
-                    </div>
-                </form>
+                <section id="pluginStageImplementation" class="plugin-studio-stage" role="tabpanel" aria-labelledby="pluginStageImplementationTab" hidden>
+                    <nav class="plugin-studio-subtabs" aria-label="Implementation views" role="tablist">
+                        <button id="pluginImplementationOverviewTab" type="button" role="tab" aria-controls="pluginImplementationOverview" aria-selected="true" data-studio-implementation-tab="overview">Overview</button>
+                        <button id="pluginImplementationManifestTab" type="button" role="tab" aria-controls="pluginImplementationManifest" aria-selected="false" tabindex="-1" data-studio-implementation-tab="manifest">Manifest</button>
+                        <button id="pluginImplementationDefinitionTab" type="button" role="tab" aria-controls="pluginImplementationDefinition" aria-selected="false" tabindex="-1" data-studio-implementation-tab="definition">Definition</button>
+                    </nav>
+                    <section id="pluginImplementationOverview" class="plugin-studio-implementation-panel" role="tabpanel" aria-labelledby="pluginImplementationOverviewTab" data-studio-implementation-panel="overview">
+                        <label for="pluginStudioGenerationInstruction">Generation requirements</label>
+                        <textarea id="pluginStudioGenerationInstruction" rows="5" maxlength="32768" placeholder="Optional extra requirements. By default, generation uses the requirements recorded in the Design conversation."></textarea>
+                        <div class="plugin-studio-composer-actions">
+                            <button id="pluginStudioGenerate" type="button">Generate Plugin Proposal</button>
+                            <button id="pluginStudioReuseGenerationInstruction" type="button" disabled>Reuse previous generation request</button>
+                        </div>
+                        <p id="pluginStudioProposalStatus" role="status" aria-live="polite">No unapplied proposal.</p>
+                        <section id="pluginStudioProposalReview" class="plugin-studio-proposal" aria-label="Generated plugin proposal" hidden>
+                            <h3 id="pluginStudioProposalTitle">Generated proposal</h3>
+                            <p id="pluginStudioProposalDescription"></p>
+                            <p id="pluginStudioProposalProvenance" class="plugin-studio-proposal-provenance"></p>
+                            <p id="pluginStudioProposalValidation" role="status"></p>
+                            <div class="plugin-studio-composer-actions">
+                                <button id="pluginStudioProposalApply" type="button">Apply to Draft</button>
+                                <button id="pluginStudioProposalDiscard" type="button">Discard Proposal</button>
+                            </div>
+                        </section>
+                        <div id="pluginStudioImplementationContent" class="plugin-studio-implementation-content"></div>
+                    </section>
+                    <section id="pluginImplementationManifest" class="plugin-studio-implementation-panel" role="tabpanel" aria-labelledby="pluginImplementationManifestTab" data-studio-implementation-panel="manifest" hidden>
+                        <h3>Manifest</h3>
+                        <pre id="pluginStudioProposalManifest" class="plugin-studio-proposal-preview" hidden></pre>
+                        <button type="button" data-studio-draft-mode="manifest" hidden>Edit saved Draft manifest</button>
+                        <div id="pluginStudioManifestEditor"></div>
+                    </section>
+                    <section id="pluginImplementationDefinition" class="plugin-studio-implementation-panel" role="tabpanel" aria-labelledby="pluginImplementationDefinitionTab" data-studio-implementation-panel="definition" hidden>
+                        <h3>Declarative definition</h3>
+                        <pre id="pluginStudioProposalDefinition" class="plugin-studio-proposal-preview" hidden></pre>
+                        <button type="button" data-studio-draft-mode="definition" hidden>Edit saved Draft definition</button>
+                        <div id="pluginStudioDefinitionEditor"></div>
+                    </section>
+                </section>
+                <section id="pluginStageTesting" class="plugin-studio-stage plugin-studio-placeholder" role="tabpanel" aria-labelledby="pluginStageTestingTab" hidden><h3>Testing</h3><p>Plugin testing is planned for MP10F. No tests have been run from this workspace.</p></section>
+                <section id="pluginStageReview" class="plugin-studio-stage plugin-studio-placeholder" role="tabpanel" aria-labelledby="pluginStageReviewTab" hidden><h3>Review</h3><p>Review and approval are planned for MP10F. This view does not change plugin status.</p></section>
+                <section id="pluginStageRelease" class="plugin-studio-stage plugin-studio-placeholder" role="tabpanel" aria-labelledby="pluginStageReleaseTab" hidden><h3>Release</h3><p>Publishing and release are planned for MP10F. No release action is available here.</p></section>
             </section>
         </section>
     </div>
